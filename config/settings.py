@@ -1,0 +1,115 @@
+"""
+Configuration for business logic constants.
+
+- Parking space layout (zones, types, counts)
+- Pricing seed data
+- Domain constants (space types, reservation statuses)
+
+How to update:
+  - To add a zone:  add an entry to SPACE_LAYOUT
+  - To change prices: update PRICING_SEED
+  - Then re-run:  python scripts/init_sql_db.py --reset
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+
+
+# =============================================================================
+# Domain Constants
+# =============================================================================
+class SpaceType:
+    STANDARD        = "standard"
+    DISABLED_ACCESS = "disabled_access"
+    EV_CHARGING     = "ev_charging"
+
+    ALL = [STANDARD, DISABLED_ACCESS, EV_CHARGING]
+
+    LABELS: dict[str, str] = {
+        STANDARD:        "Standard",
+        DISABLED_ACCESS: "Disabled Access",
+        EV_CHARGING:     "EV Charging",
+    }
+
+
+class ReservationStatus:
+    PENDING   = "pending"
+    APPROVED  = "approved"
+    REJECTED  = "rejected"
+    CANCELLED = "cancelled"
+    COMPLETED = "completed"
+
+    ALL = [PENDING, APPROVED, REJECTED, CANCELLED, COMPLETED]
+
+    BLOCKING = [PENDING, APPROVED]
+
+    TERMINAL = [REJECTED, CANCELLED, COMPLETED]
+
+
+# =============================================================================
+# Parking Space Layout
+# =============================================================================
+# To add a new zone: append an entry below and re-run init_sql_db.py --reset
+@dataclass
+class ZoneConfig:
+    zone:       str
+    level:      str   # "0" = Ground Floor, "1" = Level 1
+    space_type: str   # must be one of SpaceType constants
+    count:      int
+    type_char:  str   # single char for space_code suffix
+
+
+SPACE_LAYOUT: list[ZoneConfig] = [
+    ZoneConfig(zone="A", level="0", space_type=SpaceType.STANDARD,        count=50, type_char="s"),
+    ZoneConfig(zone="B", level="0", space_type=SpaceType.DISABLED_ACCESS, count=10, type_char="d"),
+    ZoneConfig(zone="C", level="0", space_type=SpaceType.EV_CHARGING,     count=8,  type_char="e"),
+    ZoneConfig(zone="D", level="1", space_type=SpaceType.STANDARD,        count=50, type_char="s"),
+]
+
+TOTAL_SPACES: int = sum(z.count for z in SPACE_LAYOUT)
+
+
+# =============================================================================
+# Pricing Seed Data
+# =============================================================================
+# Rule enforced by DB CHECK constraint: daily_rate = hourly_rate * 10
+# To update prices:
+#   1. Change values here
+#   2. Run: python scripts/init_sql_db.py --reset
+#      OR:  UPDATE pricing SET ... in SQLite directly (for live updates)
+@dataclass
+class PricingConfig:
+    space_type:   str
+    hourly_rate:  float
+    ev_kwh_rate:  float | None = None  # only for ev_charging
+    currency:     str = "UAH"
+
+    @property
+    def daily_rate(self) -> float:
+        """Always derived from hourly_rate — matches DB CHECK constraint."""
+        return round(self.hourly_rate * 10, 2)
+
+
+PRICING_SEED: list[PricingConfig] = [
+    PricingConfig(
+        space_type="standard",
+        hourly_rate=40.0,
+    ),
+    PricingConfig(
+        space_type="disabled_access",
+        hourly_rate=20.0,
+    ),
+    PricingConfig(
+        space_type="ev_charging",
+        hourly_rate=50.0,
+        ev_kwh_rate=8.0,
+    ),
+]
+
+
+# =============================================================================
+# Cancellation Policy
+# =============================================================================
+class CancellationPolicy:
+    # Minimum hours before start_datetime to allow cancellation
+    MIN_HOURS_BEFORE_START: int = 2
