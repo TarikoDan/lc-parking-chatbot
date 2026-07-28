@@ -1,0 +1,82 @@
+[
+  {
+    "question": "Where is LC Parking located?",
+    "ground_truth": "LC Parking is located at 14, Uhorska Street, Syhiv District, Lviv City."
+  },
+  {
+    "question": "What are the working hours on Monday?",
+    "ground_truth": "LC Parking is open Monday to Friday from 07:00 to 22:00."
+  },
+  {
+    "question": "What are the working hours on Sunday?",
+    "ground_truth": "On Sundays and public holidays LC Parking is open from 09:00 to 20:00."
+  },
+  {
+    "question": "What are the working hours on Saturday?",
+    "ground_truth": "On Saturdays LC Parking is open from 08:00 to 23:00."
+  },
+  {
+    "question": "What parking space types are available at LC Parking?",
+    "ground_truth": "LC Parking offers three types of spaces: Standard, Disabled Access, and EV Charging."
+  },
+  {
+    "question": "How many EV charging spaces are available?",
+    "ground_truth": "There are 8 EV charging spaces located in Zone C on the Ground Floor."
+  },
+  {
+    "question": "What EV charging connector types are available?",
+    "ground_truth": "LC Parking provides Type 2 (AC, 22 kW) and CCS Combo 2 (DC, 50 kW) connectors."
+  },
+  {
+    "question": "What is the total parking capacity?",
+    "ground_truth": "LC Parking has a total capacity of 120 parking spaces across 2 levels."
+  },
+  {
+    "question": "What information is required to make a reservation?",
+    "ground_truth": "To make a reservation you need to provide your name, vehicle registration number, reservation start and end time, and requested space type."
+  },
+  {
+    "question": "Does submitting a reservation request guarantee approval?",
+    "ground_truth": "No, submitting a reservation request does not guarantee approval. The facility reviews the request based on availability and operational conditions."
+  },
+  {
+    "question": "What happens if I arrive late for my reservation?",
+    "ground_truth": "If you arrive within 30 minutes after the reservation start time your space will be held. After 30 minutes the space may be released and a no-show fee applied."
+  },
+  {
+    "question": "Can I cancel my reservation for free?",
+    "ground_truth": "Cancellations made more than 2 hours before the reservation start time are free of charge."
+  },
+  {
+    "question": "What is the cancellation fee if I cancel less than 2 hours before the start time?",
+    "ground_truth": "A cancellation fee of 20 UAH applies if you cancel less than 2 hours before the reservation start time."
+  },
+  {
+    "question": "What is the no-show fee?",
+    "ground_truth": "The no-show fee is 40 UAH. The space is released after 30 minutes if the customer does not arrive."
+  },
+  {
+    "question": "Can I modify an existing reservation?",
+    "ground_truth": "Reservation modifications are treated as a cancellation of the existing reservation followed by a new reservation request."
+  },
+  {
+    "question": "Are overnight reservations supported?",
+    "ground_truth": "No, overnight reservations are not supported. Reservations must begin and end within the same calendar day and within operating hours."
+  },
+  {
+    "question": "What are the nearby landmarks to LC Parking?",
+    "ground_truth": "Nearby landmarks include Central Business Plaza, Lviv City Library, Liberty Shopping Center, Central Bus Station, and Hills Office Tower."
+  },
+  {
+    "question": "Are non-electric vehicles allowed to park in EV charging spaces?",
+    "ground_truth": "No, EV charging spaces are strictly reserved for electric vehicles that require charging. Non-electric vehicles are prohibited."
+  },
+  {
+    "question": "What are the prohibited areas for parking?",
+    "ground_truth": "Parking is not allowed in entry lanes, exit lanes, pedestrian walkways, fire lanes, service areas, emergency access areas, and spaces reserved for other users."
+  },
+  {
+    "question": "How can I contact LC Parking support?",
+    "ground_truth": "You can contact LC Parking support by phone at 0 800 200 PARK HELP or by email at support@lc-parking.com."
+  }
+]
