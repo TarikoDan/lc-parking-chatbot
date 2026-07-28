@@ -38,3 +38,17 @@ source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 # Edit .env and add your API_KEYs
+```
+### 3. Initialize Databases
+```bash
+# 1. Set up SQLite schema and seed demo data
+python scripts/init_sql_db.py
+
+# 2. Ingest PDF knowledge base into ChromaDB
+python scripts/ingest_parking_knowledge.py
+```
+
+### 4. Run the Application
+```bash
+streamlit run app/main.py
+```
