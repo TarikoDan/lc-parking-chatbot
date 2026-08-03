@@ -12,38 +12,61 @@ How to update:
 """
 
 from __future__ import annotations
-from dataclasses import dataclass, field
 
+from dataclasses import dataclass
 
 # =============================================================================
 # Domain Constants
 # =============================================================================
+PARKING_TIMEZONE = "Europe/Kyiv"
+
+
 class SpaceType:
-    STANDARD        = "standard"
+    STANDARD = "standard"
     DISABLED_ACCESS = "disabled_access"
-    EV_CHARGING     = "ev_charging"
+    EV_CHARGING = "ev_charging"
 
     ALL = [STANDARD, DISABLED_ACCESS, EV_CHARGING]
 
     LABELS: dict[str, str] = {
-        STANDARD:        "Standard",
+        STANDARD: "Standard",
         DISABLED_ACCESS: "Disabled Access",
-        EV_CHARGING:     "EV Charging",
+        EV_CHARGING: "EV Charging",
     }
+
+    @classmethod
+    def label(cls, space_type: str) -> str:
+        return cls.LABELS.get(space_type, space_type)
 
 
 class ReservationStatus:
-    PENDING   = "pending"
-    APPROVED  = "approved"
-    REJECTED  = "rejected"
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
     CANCELLED = "cancelled"
     COMPLETED = "completed"
+    EXPIRED = "expired"  # auto-set when start_datetime < now and status was pending
 
-    ALL = [PENDING, APPROVED, REJECTED, CANCELLED, COMPLETED]
+    ALL = [PENDING, APPROVED, REJECTED, CANCELLED, COMPLETED, EXPIRED]
+    BLOCKING = [PENDING, APPROVED]  # count against availability
+    TERMINAL = [REJECTED, CANCELLED, COMPLETED, EXPIRED]  # no further transitions
 
-    BLOCKING = [PENDING, APPROVED]
+    EMOJI: dict[str, str] = {
+        PENDING: "⏳",
+        APPROVED: "✅",
+        REJECTED: "❌",
+        CANCELLED: "🚫",
+        COMPLETED: "🏁",
+        EXPIRED: "⌛",
+    }
 
-    TERMINAL = [REJECTED, CANCELLED, COMPLETED]
+    @classmethod
+    def emoji(cls, status: str) -> str:
+        return cls.EMOJI.get(status, "")
+
+    @classmethod
+    def display(cls, status: str) -> str:
+        return f"{cls.emoji(status)} {status.capitalize()}"
 
 
 # =============================================================================
@@ -52,18 +75,18 @@ class ReservationStatus:
 # To add a new zone: append an entry below and re-run init_sql_db.py --reset
 @dataclass
 class ZoneConfig:
-    zone:       str
-    level:      str   # "0" = Ground Floor, "1" = Level 1
-    space_type: str   # must be one of SpaceType constants
-    count:      int
-    type_char:  str   # single char for space_code suffix
+    zone: str
+    level: str  # "0" = Ground Floor, "1" = Level 1
+    space_type: str  # must be one of SpaceType constants
+    count: int
+    type_char: str  # single char for space_code suffix
 
 
 SPACE_LAYOUT: list[ZoneConfig] = [
-    ZoneConfig(zone="A", level="0", space_type=SpaceType.STANDARD,        count=50, type_char="s"),
+    ZoneConfig(zone="A", level="0", space_type=SpaceType.STANDARD, count=50, type_char="s"),
     ZoneConfig(zone="B", level="0", space_type=SpaceType.DISABLED_ACCESS, count=10, type_char="d"),
-    ZoneConfig(zone="C", level="0", space_type=SpaceType.EV_CHARGING,     count=8,  type_char="e"),
-    ZoneConfig(zone="D", level="1", space_type=SpaceType.STANDARD,        count=50, type_char="s"),
+    ZoneConfig(zone="C", level="0", space_type=SpaceType.EV_CHARGING, count=20, type_char="e"),
+    ZoneConfig(zone="D", level="1", space_type=SpaceType.STANDARD, count=50, type_char="s"),
 ]
 
 TOTAL_SPACES: int = sum(z.count for z in SPACE_LAYOUT)
@@ -79,10 +102,10 @@ TOTAL_SPACES: int = sum(z.count for z in SPACE_LAYOUT)
 #      OR:  UPDATE pricing SET ... in SQLite directly (for live updates)
 @dataclass
 class PricingConfig:
-    space_type:   str
-    hourly_rate:  float
-    ev_kwh_rate:  float | None = None  # only for ev_charging
-    currency:     str = "UAH"
+    space_type: str
+    hourly_rate: float
+    ev_kwh_rate: float | None = None  # only for ev_charging
+    currency: str = "UAH"
 
     @property
     def daily_rate(self) -> float:
@@ -91,19 +114,9 @@ class PricingConfig:
 
 
 PRICING_SEED: list[PricingConfig] = [
-    PricingConfig(
-        space_type="standard",
-        hourly_rate=40.0,
-    ),
-    PricingConfig(
-        space_type="disabled_access",
-        hourly_rate=20.0,
-    ),
-    PricingConfig(
-        space_type="ev_charging",
-        hourly_rate=50.0,
-        ev_kwh_rate=8.0,
-    ),
+    PricingConfig(space_type="standard", hourly_rate=40.0),
+    PricingConfig(space_type="disabled_access", hourly_rate=20.0),
+    PricingConfig(space_type="ev_charging", hourly_rate=50.0, ev_kwh_rate=8.0),
 ]
 
 

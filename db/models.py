@@ -3,8 +3,11 @@ SQLite schema definitions and database initialization.
 Run scripts/init_sql_db.py to apply.
 """
 
-import sqlite3
 import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -12,28 +15,40 @@ load_dotenv()
 DB_PATH = os.getenv("SQLITE_DB_PATH", "data/sqlite/parking.db")
 
 
-def get_connection() -> sqlite3.Connection:
+@contextmanager
+def get_connection() -> Iterator[sqlite3.Connection]:
     """
-    Returns a SQLite connection with foreign key enforcement enabled.
-    Use as a context manager:
-        with get_connection() as conn:
-            ...
+    Yield a SQLite connection with foreign keys enabled.
+
+    The connection is committed on success, rolled back on failure,
+    and always closed.
     """
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.row_factory = sqlite3.Row
-    return conn
+
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
-    """
-    Creates all tables and views if they do not already exist.
-    Safe to call multiple times (idempotent).
-    """
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    """Create database tables and indexes when they do not exist."""
+    database_directory = os.path.dirname(DB_PATH)
+
+    if database_directory:
+        os.makedirs(database_directory, exist_ok=True)
 
     with get_connection() as conn:
         cursor = conn.cursor()
+
+        # TODO remove the old inaccurate summary view if it exists.
+        cursor.execute("DROP VIEW IF EXISTS availability_summary")
 
         # ── Table: parking_spaces ──────────────────────────────────────────────
         cursor.execute("""
@@ -44,9 +59,7 @@ def init_db() -> None:
                 level       TEXT    NOT NULL,
                 space_type  TEXT    NOT NULL CHECK (
                                 space_type IN ('standard', 'disabled_access', 'ev_charging')
-                            ),
-                is_active   INTEGER NOT NULL DEFAULT 1
-                                    CHECK (is_active IN (0, 1))
+                            )
             )
         """)
 
@@ -59,9 +72,7 @@ def init_db() -> None:
                               ),
                 hourly_rate   REAL    NOT NULL CHECK (hourly_rate > 0),
                 daily_rate    REAL    NOT NULL CHECK (daily_rate > 0),
-                ev_kwh_rate   REAL             CHECK (
-                                  ev_kwh_rate IS NULL OR ev_kwh_rate > 0
-                              ),
+                ev_kwh_rate   REAL             CHECK (ev_kwh_rate IS NULL OR ev_kwh_rate > 0),
                 currency      TEXT    NOT NULL DEFAULT 'UAH',
                 updated_at    TEXT    NOT NULL,
                 CHECK (daily_rate = ROUND(hourly_rate * 10, 2))
@@ -78,14 +89,14 @@ def init_db() -> None:
                 space_type      TEXT    NOT NULL CHECK (
                                     space_type IN ('standard', 'disabled_access', 'ev_charging')
                                 ),
-                space_id        INTEGER          REFERENCES parking_spaces(space_id)
-                                                 ON DELETE RESTRICT,
+                space_id        INTEGER REFERENCES parking_spaces(space_id)
+                                        ON DELETE RESTRICT,
                 start_datetime  TEXT    NOT NULL,
                 end_datetime    TEXT    NOT NULL,
                 status          TEXT    NOT NULL DEFAULT 'pending' CHECK (
                                     status IN (
                                         'pending', 'approved', 'rejected',
-                                        'cancelled', 'completed'
+                                        'cancelled', 'completed', 'expired'
                                     )
                                 ),
                 created_at      TEXT    NOT NULL,
@@ -93,26 +104,6 @@ def init_db() -> None:
                 admin_comment   TEXT,
                 CHECK (end_datetime > start_datetime)
             )
-        """)
-
-        # ── View: availability_summary ────────────────────────────────────────
-        # Availability is computed, never stored — prevents stale data.
-        cursor.execute("DROP VIEW IF EXISTS availability_summary")
-        cursor.execute("""
-            CREATE VIEW availability_summary AS
-            SELECT
-                ps.zone,
-                ps.level,
-                ps.space_type,
-                COUNT(ps.space_id)                              AS total_spaces,
-                COUNT(r.reservation_id)                         AS reserved_count,
-                COUNT(ps.space_id) - COUNT(r.reservation_id)   AS available_count
-            FROM parking_spaces ps
-            LEFT JOIN reservations r
-                ON  ps.space_id = r.space_id
-                AND r.status    IN ('pending', 'approved')
-            WHERE ps.is_active = 1
-            GROUP BY ps.zone, ps.level, ps.space_type
         """)
 
         # ── Indexes for performance ────────────────────────────────────────────
@@ -128,9 +119,23 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_reservations_datetime
             ON reservations (start_datetime, end_datetime)
         """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_reservations_space_time
+            ON reservations (space_id, status, start_datetime, end_datetime)
+        """)
 
-        conn.commit()
         print(f"✅ Database initialized at: {DB_PATH}")
+
+
+def reset_db() -> None:
+    """Drop all application tables and legacy views."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+
+        cursor.execute("DROP VIEW IF EXISTS availability_summary")
+        cursor.execute("DROP TABLE IF EXISTS reservations")
+        cursor.execute("DROP TABLE IF EXISTS pricing")
+        cursor.execute("DROP TABLE IF EXISTS parking_spaces")
 
 
 if __name__ == "__main__":

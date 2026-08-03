@@ -3,53 +3,13 @@ Seeds the database using values defined in config/settings.py.
 Safe to call multiple times — uses INSERT OR IGNORE.
 """
 
-from datetime import datetime, timezone
+from config.settings import PRICING_SEED, SPACE_LAYOUT
 from db.models import get_connection
-from config.settings import SPACE_LAYOUT, PRICING_SEED
-
-
-def seed_spaces(conn) -> int:
-    cursor = conn.cursor()
-    inserted = 0
-
-    for zone in SPACE_LAYOUT:
-        for i in range(1, zone.count + 1):
-            space_code = f"{zone.level}-{zone.zone}-{i:02d}-{zone.type_char}"
-            cursor.execute(
-                """
-                INSERT OR IGNORE INTO parking_spaces
-                    (space_code, zone, level, space_type, is_active)
-                VALUES (?, ?, ?, ?, 1)
-                """,
-                (space_code, zone.zone, zone.level, zone.space_type),
-            )
-            inserted += cursor.rowcount
-
-    conn.commit()
-    return inserted
-
-
-def seed_pricing(conn) -> int:
-    cursor = conn.cursor()
-    inserted = 0
-    now = datetime.now(timezone.utc).isoformat()
-
-    for p in PRICING_SEED:
-        cursor.execute(
-            """
-            INSERT OR IGNORE INTO pricing
-                (space_type, hourly_rate, daily_rate, ev_kwh_rate, currency, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (p.space_type, p.hourly_rate, p.daily_rate, p.ev_kwh_rate, p.currency, now),
-        )
-        inserted += cursor.rowcount
-
-    conn.commit()
-    return inserted
+from db.repositories import seed_pricing, seed_spaces
 
 
 def seed_all() -> None:
+    """Seed configured parking spaces and pricing rows."""
     with get_connection() as conn:
         spaces_added  = seed_spaces(conn)
         pricing_added = seed_pricing(conn)
