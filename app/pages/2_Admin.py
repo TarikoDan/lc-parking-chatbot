@@ -1,177 +1,532 @@
 """
 LC Parking — Admin Dashboard.
 
-- Password-gated access
-- View all reservations with filtering
+Integrates the HITL agent for reservation review and processing:
+- Display reservation workload and current parking time.
+- Auto-expire outdated pending reservations.
+- Provide an admin HITL chat for operational instructions.
+- Require explicit human confirmation before batch writes.
+- Provide manual single-reservation fallback actions.
+
+The HITL LLM may analyse data and stage proposals.
+Only Admin dashboard confirmation invokes database-writing tools.
 """
 
-import sys
-import os
+from __future__ import annotations
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
+import os
+import sys
+from datetime import datetime
 
 import streamlit as st
 from dotenv import load_dotenv
-from datetime import datetime
+from langchain_core.messages import AIMessage, HumanMessage
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 load_dotenv()
 
-from db.models import get_connection
-from config.settings import SpaceType, ReservationStatus
+from agents.hitl_agent import build_hitl_model, run_admin_assistant
+from agents.tools.hitl_tools import (
+    approve_reservation,
+    bulk_approve_pending_reservations,
+    bulk_reject_pending_reservations,
+    reject_reservation,
+)
+from config.settings import ReservationStatus, SpaceType
+from db.repositories import (
+    expire_pending_reservations,
+    get_available_spaces_for_reservation,
+    get_reservation_status_counts,
+    list_reservations,
+)
+from utils.time_utils import parking_now_text
 
-# ---------------------------------------------------------------------------
-# Page config
-# ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="LC Parking — Admin",
     page_icon="🔐",
     layout="wide",
 )
 
-# ---------------------------------------------------------------------------
-# Authentication
-# ---------------------------------------------------------------------------
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 
+
+def get_pending_count(status_counts: dict[str, int]) -> int:
+    return status_counts.get(ReservationStatus.PENDING, 0)
+
+
+def get_available_space_codes(reservation: dict[str, object]) -> list[str]:
+    spaces = get_available_spaces_for_reservation(
+        str(reservation["reservation_id"])
+    )
+
+    if not spaces:
+        return []
+
+    return [space["space_code"] for space in spaces]
+
+
+def load_reservations(
+        status_filter: str,
+        type_filter: str,
+) -> list[dict[str, object]]:
+    return list_reservations(
+        status=None if status_filter == "all" else status_filter,
+        space_type=None if type_filter == "all" else type_filter,
+    )
+
+
+def initialize_session_state() -> None:
+    st.session_state.setdefault("admin_authenticated", False)
+    st.session_state.setdefault("admin_messages", [])
+    st.session_state.setdefault("pending_hitl_proposal", None)
+    st.session_state.setdefault("admin_flash_message", None)
+
+
+def show_flash_message() -> None:
+    flash = st.session_state.get("admin_flash_message")
+
+    if not flash:
+        return
+
+    if flash["kind"] == "success":
+        st.success(flash["content"])
+    elif flash["kind"] == "warning":
+        st.warning(flash["content"])
+    elif flash["kind"] == "error":
+        st.error(flash["content"])
+    else:
+        st.info(flash["content"])
+
+    st.session_state.admin_flash_message = None
+
+
+@st.cache_resource
+def get_hitl_model():
+    return build_hitl_model()
+
+
+initialize_session_state()
+
 if not ADMIN_PASSWORD:
-    st.error("ADMIN_PASSWORD is not set in .env — cannot open dashboard.")
+    st.error("ADMIN_PASSWORD is not configured in .env.")
     st.stop()
 
-if "admin_authenticated" not in st.session_state:
-    st.session_state.admin_authenticated = False
-
 if not st.session_state.admin_authenticated:
-    st.title("🔐 Admin Login")
-    with st.form("login_form"):
+    st.title("🔐 LC Parking Admin Login")
+
+    with st.form("admin_login_form"):
         username = st.text_input("Username")
         password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Login")
+        submitted = st.form_submit_button(
+            "Login",
+            type="primary",
+            use_container_width=True,
+        )
 
     if submitted:
         if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
             st.session_state.admin_authenticated = True
             st.rerun()
-        else:
-            st.error("Invalid credentials.")
+
+        st.error("Invalid credentials.")
+
     st.stop()
 
-# ---------------------------------------------------------------------------
-# Dashboard
-# ---------------------------------------------------------------------------
-col1, col2 = st.columns([8, 1])
-with col1:
-    st.title("🅿️ LC Parking — Admin Dashboard")
-with col2:
-    if st.button("Logout"):
-        st.session_state.admin_authenticated = False
-        st.rerun()
+expired_count = expire_pending_reservations()
+status_counts = get_reservation_status_counts()
+pending_count = get_pending_count(status_counts)
+hitl_model = get_hitl_model()
 
-st.divider()
+title_column, logout_column = st.columns([8, 1])
 
-# ---------------------------------------------------------------------------
-# Filters
-# ---------------------------------------------------------------------------
-col_status, col_type, col_refresh = st.columns([3, 3, 1])
+with title_column:
+    badge = f" · 🔔 {pending_count} pending" if pending_count else ""
 
-with col_status:
-    status_filter = st.selectbox(
-        "Filter by status",
-        options=["all"] + ReservationStatus.ALL,
-        index=1,   # default: "pending"
+    st.title(f"🅿️ LC Parking — Admin Dashboard{badge}")
+    st.caption(
+        f"Current LC Parking time: **{parking_now_text()}**"
     )
 
-with col_type:
-    type_filter = st.selectbox(
-        "Filter by space type",
-        options=["all"] + SpaceType.ALL,
-    )
-
-with col_refresh:
+with logout_column:
     st.markdown("<br>", unsafe_allow_html=True)
-    if st.button("🔄 Refresh"):
+
+    if st.button("Logout", use_container_width=True):
+        st.session_state.admin_authenticated = False
+        st.session_state.admin_messages = []
+        st.session_state.pending_hitl_proposal = None
         st.rerun()
 
-# ---------------------------------------------------------------------------
-# Load reservations
-# ---------------------------------------------------------------------------
-with get_connection() as conn:
-    query  = "SELECT * FROM reservations WHERE true"
-    params = []
+if expired_count:
+    st.info(
+        f"⌛ Automatically expired {expired_count} pending reservation(s) "
+        "whose start time has already passed."
+    )
 
-    if status_filter != "all":
-        query  += " AND status = ?"
-        params.append(status_filter)
-
-    if type_filter != "all":
-        query  += " AND space_type = ?"
-        params.append(type_filter)
-
-    query += " ORDER BY created_at DESC"
-    rows   = conn.execute(query, params).fetchall()
-
-# ---------------------------------------------------------------------------
-# Summary metrics
-# ---------------------------------------------------------------------------
-with get_connection() as conn:
-    counts = {
-        s: conn.execute(
-            "SELECT COUNT(*) FROM reservations WHERE status = ?", (s,)
-        ).fetchone()[0]
-        for s in ReservationStatus.ALL
-    }
-
-m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("⏳ Pending",   counts["pending"])
-m2.metric("✅ Approved",  counts["approved"])
-m3.metric("❌ Rejected",  counts["rejected"])
-m4.metric("🚫 Cancelled", counts["cancelled"])
-m5.metric("🏁 Completed", counts["completed"])
+show_flash_message()
 
 st.divider()
 
-# ---------------------------------------------------------------------------
-# Reservations table + actions
-# ---------------------------------------------------------------------------
-if not rows:
-    st.info("No reservations match the current filters.")
-else:
-    st.markdown(f"**{len(rows)} reservation(s) found**")
+metric_columns = st.columns(6)
 
-    for row in rows:
-        start  = datetime.fromisoformat(row["start_datetime"])
-        end    = datetime.fromisoformat(row["end_datetime"])
-        label  = SpaceType.LABELS.get(row["space_type"], row["space_type"])
+for column, status in zip(metric_columns, ReservationStatus.ALL):
+    with column:
+        column.metric(
+            ReservationStatus.display(status),
+            status_counts.get(status, 0),
+        )
 
-        status_emoji = {
-            "pending":   "⏳",
-            "approved":  "✅",
-            "rejected":  "❌",
-            "cancelled": "🚫",
-            "completed": "🏁",
-        }.get(row["status"], "")
+st.divider()
 
-        with st.expander(
-            f"{status_emoji} {row['first_name']} {row['last_name']} — "
-            f"{label} — {start.strftime('%d %b %Y %H:%M')}",
-            expanded=(row["status"] == "pending"),
-        ):
-            st.markdown(f"**ID:** `{row['reservation_id'][:8].upper()}`")
-            st.markdown(f"**Full ID:** `{row['reservation_id']}`")
-            st.markdown(f"**Name:** {row['first_name']} {row['last_name']}")
-            st.markdown(f"**Plate:** `{row['car_number']}`")
-            st.markdown(f"**Type:** {label}")
-            st.markdown(
-                f"**Time:** {start.strftime('%d %b %Y')} "
-                f"{start.strftime('%H:%M')} – {end.strftime('%H:%M')}"
+st.subheader("🤖 HITL Operations Assistant")
+
+st.caption(
+    "Use natural-language instructions for workload analysis and batch "
+    "operations. The assistant can prepare a proposal, but only you can "
+    "apply it."
+)
+
+chat_container = st.container(height=460, border=True)
+
+with chat_container:
+    if not st.session_state.admin_messages:
+        st.markdown(
+            """
+**Examples**
+- “Show all pending reservations for today.”
+- “How busy are we tomorrow?”
+- “Approve all pending EV reservations tomorrow and prefer Zone C.”
+- “Approve all standard reservations today, but do not use Level 1.”
+- “Reject all reservations before 08:30 tomorrow because we open late.”
+            """
+        )
+
+    for message in st.session_state.admin_messages:
+        role = "user" if isinstance(message, HumanMessage) else "assistant"
+
+        with st.chat_message(role):
+            st.markdown(str(message.content))
+
+proposal = st.session_state.pending_hitl_proposal
+
+if proposal:
+    st.warning(
+        "A batch action is waiting for your final confirmation. "
+        "No reservation has been changed yet."
+    )
+
+    with st.container(border=True):
+        st.markdown(f"### Proposed action: {proposal.display_action}")
+
+        proposal_columns = st.columns(3)
+
+        with proposal_columns[0]:
+            st.metric(
+                "Affected reservations",
+                len(proposal.reservation_ids),
             )
-            st.markdown(f"**Status:** {status_emoji} {row['status'].capitalize()}")
 
-            if row["space_id"]:
-                st.markdown(f"**Assigned space:** `{row['space_id']}`")
+        with proposal_columns[1]:
+            if proposal.action == "bulk_approve":
+                zones = ", ".join(proposal.preferred_zones) or "No preference"
+                st.metric("Preferred zones", zones)
+            else:
+                st.metric("Operation", "Bulk rejection")
 
-            if row["admin_comment"]:
-                st.markdown(f"**Admin note:** {row['admin_comment']}")
+        with proposal_columns[2]:
+            if proposal.action == "bulk_approve":
+                levels = ", ".join(proposal.excluded_levels) or "None"
+                st.metric("Excluded levels", levels)
+            else:
+                st.metric("Customer reason", "Provided")
 
-            if row["status"] == "pending":
-                st.caption("⏳ Awaiting admin action — available in Stage 2.")
+        references = [
+            reservation_id[:8].upper()
+            for reservation_id in proposal.reservation_ids
+        ]
+
+        st.markdown(
+            "**Reservation references:** "
+            f"{', '.join(f'`{reference}`' for reference in references)}"
+        )
+
+        if proposal.admin_comment:
+            st.markdown(
+                f"**Customer-facing comment:** {proposal.admin_comment}"
+            )
+
+        apply_column, cancel_column = st.columns(2)
+
+        with apply_column:
+            if st.button(
+                    "Apply proposed action",
+                    type="primary",
+                    use_container_width=True,
+            ):
+                try:
+                    with st.spinner("Applying confirmed action..."):
+                        if proposal.action == "bulk_approve":
+                            result = bulk_approve_pending_reservations.invoke(
+                                proposal.tool_kwargs()
+                            )
+                        else:
+                            result = bulk_reject_pending_reservations.invoke(
+                                proposal.tool_kwargs()
+                            )
+
+                    st.session_state.admin_messages.append(
+                        AIMessage(
+                            content=(
+                                "**Confirmed action result**\n\n"
+                                f"{result}"
+                            )
+                        )
+                    )
+
+                    st.session_state.pending_hitl_proposal = None
+                    st.session_state.admin_flash_message = {
+                        "kind": "success",
+                        "content": str(result),
+                    }
+                    st.rerun()
+
+                except Exception as exc:
+                    st.error(
+                        f"Unable to apply the proposed action: {exc}"
+                    )
+
+        with cancel_column:
+            if st.button(
+                    "Cancel proposal",
+                    use_container_width=True,
+            ):
+                st.session_state.admin_messages.append(
+                    AIMessage(
+                        content=(
+                            "The proposed action was cancelled by the "
+                            "administrator. No reservation was changed."
+                        )
+                    )
+                )
+                st.session_state.pending_hitl_proposal = None
+                st.rerun()
+
+else:
+    admin_instruction = st.chat_input(
+        "Ask about reservations or request an operational action...",
+        key="admin_hitl_input",
+    )
+
+    if admin_instruction:
+        try:
+            with st.spinner(
+                    "HITL assistant is analysing the request..."
+            ):
+                result, updated_history = run_admin_assistant(
+                    instruction=admin_instruction,
+                    current_datetime=parking_now_text(),
+                    hitl_model=hitl_model,
+                    history=st.session_state.admin_messages,
+                )
+
+            st.session_state.admin_messages = updated_history
+
+            if result.proposal:
+                st.session_state.pending_hitl_proposal = result.proposal
+
+            st.rerun()
+
+        except Exception as exc:
+            st.error(
+                f"HITL assistant failed to process the request: {exc}"
+            )
+
+st.divider()
+
+# 1. Create a columns layout to align the header and the toggle switch
+header_col, toggle_col = st.columns([3, 1])
+with header_col:
+    st.subheader("📋 Reservation Management")
+with toggle_col:
+    # Slightly pushes the toggle switch down to line up with the subheader
+    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+    show_management = st.toggle("Show Panel", value=True)
+
+# 2. Only render the management content if the toggle is active
+if show_management:
+    filter_status_column, filter_type_column, refresh_column = st.columns(
+        [3, 3, 1]
+    )
+
+    with filter_status_column:
+        status_filter = st.selectbox(
+            "Filter by status",
+            options=["all", *ReservationStatus.ALL],
+            index=1,
+            format_func=lambda value: (
+                "All statuses"
+                if value == "all"
+                else ReservationStatus.display(value)
+            ),
+        )
+
+    with filter_type_column:
+        type_filter = st.selectbox(
+            "Filter by space type",
+            options=["all", *SpaceType.ALL],
+            format_func=lambda value: (
+                "All types"
+                if value == "all"
+                else SpaceType.label(value)
+            ),
+        )
+
+    with refresh_column:
+        st.markdown("<br>", unsafe_allow_html=True)
+
+        if st.button("🔄 Refresh", use_container_width=True):
+            st.rerun()
+
+    reservations = load_reservations(
+        status_filter=status_filter,
+        type_filter=type_filter,
+    )
+
+    if not reservations:
+        st.info("No reservations match the current filters.")
+    else:
+        st.caption(f"{len(reservations)} reservation(s) found.")
+
+        for row in reservations:
+            start = datetime.fromisoformat(str(row["start_datetime"]))
+            end = datetime.fromisoformat(str(row["end_datetime"]))
+
+            title = (
+                f"{ReservationStatus.emoji(str(row['status']))} "
+                f"{row['first_name']} {row['last_name']} · "
+                f"{SpaceType.label(str(row['space_type']))} · "
+                f"{start.strftime('%d %b %Y, %H:%M')}–"
+                f"{end.strftime('%H:%M')}"
+            )
+
+            with st.expander(title):
+                details_column, actions_column = st.columns([3, 2])
+
+                with details_column:
+                    st.markdown("#### Reservation details")
+                    st.markdown(
+                        f"**Reference:** `{str(row['reservation_id'])[:8].upper()}`"
+                    )
+                    st.markdown(f"**Full ID:** `{row['reservation_id']}`")
+                    st.markdown(
+                        f"**Customer:** {row['first_name']} {row['last_name']}"
+                    )
+                    st.markdown(f"**Vehicle:** `{row['car_number']}`")
+                    st.markdown(
+                        f"**Type:** {SpaceType.label(str(row['space_type']))}"
+                    )
+                    st.markdown(
+                        f"**Time:** {start.strftime('%d %b %Y, %H:%M')} – "
+                        f"{end.strftime('%d %b %Y, %H:%M')}"
+                    )
+                    st.markdown(
+                        f"**Status:** "
+                        f"{ReservationStatus.display(str(row['status']))}"
+                    )
+                    st.markdown(
+                        "**Assigned space:** "
+                        f"`{row['assigned_space_code'] or 'Not assigned'}`"
+                    )
+
+                    if row["admin_comment"]:
+                        st.markdown(f"**Admin note:** {row['admin_comment']}")
+
+                with actions_column:
+                    reservation_id = str(row["reservation_id"])
+
+                    if row["status"] == ReservationStatus.PENDING:
+                        st.markdown("#### Manual action")
+
+                        available_spaces = get_available_space_codes(row)
+
+                        if available_spaces:
+                            selected_space = st.selectbox(
+                                "Assign parking space",
+                                options=available_spaces,
+                                key=f"manual_space_{reservation_id}",
+                            )
+                        else:
+                            selected_space = None
+                            st.warning(
+                                "No compatible physical space is available "
+                                "for this time window."
+                            )
+
+                        comment = st.text_input(
+                            "Customer-facing comment",
+                            key=f"manual_comment_{reservation_id}",
+                            placeholder=(
+                                "Optional for approval; required for rejection"
+                            ),
+                        )
+
+                        approve_column, reject_column = st.columns(2)
+
+                        with approve_column:
+                            if st.button(
+                                    "✅ Approve",
+                                    key=f"manual_approve_{reservation_id}",
+                                    type="primary",
+                                    disabled=selected_space is None,
+                                    use_container_width=True,
+                            ):
+                                result = approve_reservation.invoke(
+                                    {
+                                        "reservation_id": reservation_id,
+                                        "space_code": selected_space,
+                                        "admin_comment": comment,
+                                    }
+                                )
+
+                                st.session_state.admin_flash_message = {
+                                    "kind": "success",
+                                    "content": str(result),
+                                }
+                                st.rerun()
+
+                        with reject_column:
+                            if st.button(
+                                    "❌ Reject",
+                                    key=f"manual_reject_{reservation_id}",
+                                    use_container_width=True,
+                            ):
+                                if not comment.strip():
+                                    st.error(
+                                        "A customer-facing rejection reason "
+                                        "is required."
+                                    )
+                                else:
+                                    result = reject_reservation.invoke(
+                                        {
+                                            "reservation_id": reservation_id,
+                                            "admin_comment": comment,
+                                        }
+                                    )
+
+                                    st.session_state.admin_flash_message = {
+                                        "kind": "warning",
+                                        "content": str(result),
+                                    }
+                                    st.rerun()
+
+                    elif row["status"] == ReservationStatus.EXPIRED:
+                        st.info(
+                            "This request expired automatically because its start "
+                            "time passed before approval."
+                        )
+
+                    else:
+                        st.caption(
+                            "No manual action is available for this reservation status."
+                        )
