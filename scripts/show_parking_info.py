@@ -1,52 +1,62 @@
 """
-Debug script: prints current parking availability and reservations.
+Debug script: prints parking capacity, pricing, and reservations.
 
 Usage:
     python scripts/show_parking_info.py
-    python scripts/show_parking_info.py --reservations   # show all reservations
-    python scripts/show_parking_info.py --status pending  # filter by status
+    python scripts/show_parking_info.py --reservations
+    python scripts/show_parking_info.py --status pending
 """
 
-import sys
-import os
 import argparse
+import os
+import sys
 from datetime import datetime
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
-from db.models import get_connection
-from config.settings import SpaceType, ReservationStatus
+from config.settings import ReservationStatus, SpaceType
+from db.repositories import (
+    get_current_space_summary,
+    get_reservation_status_counts,
+    list_prices,
+    list_reservations,
+)
+from utils.time_utils import parking_now_text
 
 
 def show_availability() -> None:
     print("\n📊 Current Availability")
-    print("─" * 55)
+    print("─" * 70)
 
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT zone, level, space_type, total_spaces, "
-            "reserved_count, available_count "
-            "FROM availability_summary "
-            "ORDER BY level, zone"
-        ).fetchall()
+    rows = get_current_space_summary()
 
     if not rows:
         print("  No spaces found. Run scripts/init_sql_db.py first.")
         return
 
-    print(f"  {'Zone':<6} {'Level':<8} {'Type':<18} {'Total':>6} "
-          f"{'Reserved':>9} {'Available':>10}")
-    print("  " + "─" * 53)
+    print(
+        f"  {'Zone':<6} {'Level':<8} {'Type':<18} "
+        f"{'Total':>6} {'Occupied':>9} {'Available':>10}"
+    )
+    print("  " + "─" * 68)
 
     for row in rows:
-        level = "Ground" if row["level"] == "0" else f"Level {row['level']}"
-        label = SpaceType.LABELS.get(row["space_type"], row["space_type"])
+        level = (
+            "Ground"
+            if row["level"] == "0"
+            else f"Level {row['level']}"
+        )
+
         print(
-            f"  {row['zone']:<6} {level:<8} {label:<18} "
-            f"{row['total_spaces']:>6} {row['reserved_count']:>9} "
+            f"  {row['zone']:<6} "
+            f"{level:<8} "
+            f"{SpaceType.label(row['space_type']):<18} "
+            f"{row['total_spaces']:>6} "
+            f"{row['occupied_count']:>9} "
             f"{row['available_count']:>10}"
         )
 
@@ -55,140 +65,144 @@ def show_pricing() -> None:
     print("\n💰 Current Pricing")
     print("─" * 55)
 
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT space_type, hourly_rate, daily_rate, "
-            "ev_kwh_rate, currency FROM pricing ORDER BY hourly_rate"
-        ).fetchall()
+    for row in list_prices():
+        ev_extra = (
+            f" + {row['ev_kwh_rate']} {row['currency']}/kWh"
+            if row["ev_kwh_rate"]
+            else ""
+        )
 
-    for row in rows:
-        label    = SpaceType.LABELS.get(row["space_type"], row["space_type"])
-        ev_extra = (f" + {row['ev_kwh_rate']} {row['currency']}/kWh"
-                    if row["ev_kwh_rate"] else "")
         print(
-            f"  {label:<20} {row['hourly_rate']:>6.1f} {row['currency']}/hr  "
-            f"{row['daily_rate']:>6.1f} {row['currency']}/day{ev_extra}"
+            f"  {SpaceType.label(row['space_type']):<20} "
+            f"{row['hourly_rate']:>6.1f} {row['currency']}/hr  "
+            f"{row['daily_rate']:>6.1f} {row['currency']}/day"
+            f"{ev_extra}"
         )
 
 
 def show_reservations(status_filter: str = "all") -> None:
-    print(f"\n📋 Reservations"
-          f"{'' if status_filter == 'all' else f' (status: {status_filter})'}")
+    title = "\n📋 Reservations"
 
-    with get_connection() as conn:
-        query  = "SELECT * FROM reservations WHERE 1=1"
-        params = []
+    if status_filter != "all":
+        title += f" (status: {status_filter})"
 
-        if status_filter != "all":
-            query  += " AND status = ?"
-            params.append(status_filter)
+    print(title)
 
-        query += " ORDER BY created_at DESC"
-        rows   = conn.execute(query, params).fetchall()
+    rows = list_reservations(
+        status=None if status_filter == "all" else status_filter
+    )
 
     if not rows:
         print("  No reservations found.")
         return
 
-    status_emoji = {
-        "pending":   "⏳",
-        "approved":  "✅",
-        "rejected":  "❌",
-        "cancelled": "🚫",
-        "completed": "🏁",
-    }
+    width_id = 12
+    width_name = 22
+    width_plate = 12
+    width_type = 18
+    width_time = 26
+    width_status = 10
 
-    # Column widths — adjust if your data is wider
-    W_ID     = 10   # [B1DFCDD9]
-    W_NAME   = 22   # First Last
-    W_PLATE  = 12   # car number
-    W_TYPE   = 18   # space type label
-    W_TIME   = 26   # 24 Jul 2026 10:00–17:00
-    W_STATUS = 10   # PENDING
-
-    # Header
     header = (
-        f"  {'ID':<{W_ID}} "
-        f"{'Name':<{W_NAME}} "
-        f"{'Plate':<{W_PLATE}} "
-        f"{'Type':<{W_TYPE}} "
-        f"{'Time':<{W_TIME}} "
-        f"{'Status':<{W_STATUS}}"
+        f"  {'ID':<{width_id}} "
+        f"{'Name':<{width_name}} "
+        f"{'Plate':<{width_plate}} "
+        f"{'Type':<{width_type}} "
+        f"{'Date        Time':<{width_time}} "
+        f"{'Status':<{width_status}}"
     )
+
     print("─" * len(header))
     print(header)
     print("─" * len(header))
 
     for row in rows:
         start = datetime.fromisoformat(row["start_datetime"])
-        end   = datetime.fromisoformat(row["end_datetime"])
-        label = SpaceType.LABELS.get(row["space_type"], row["space_type"])
-        emoji = status_emoji.get(row["status"], "  ")
+        end = datetime.fromisoformat(row["end_datetime"])
 
-        rid    = f"[{row['reservation_id'][:8].upper()}]"
-        name   = f"{row['first_name']} {row['last_name']}"
-        plate  = row["car_number"]
-        time   = f"{start.strftime('%d %b %Y %H:%M')}–{end.strftime('%H:%M')}"
-        status = row["status"].upper()
+        reservation_id = f"[{row['reservation_id'][:8].upper()}]"
+        name = f"{row['first_name']} {row['last_name']}"
+        time_text = (
+            f"{start.strftime('%d %b %Y %H:%M')}–"
+            f"{end.strftime('%H:%M')}"
+        )
 
         print(
-            f"  {emoji} {rid:<{W_ID}} "
-            f"{name:<{W_NAME}} "
-            f"{plate:<{W_PLATE}} "
-            f"{label:<{W_TYPE}} "
-            f"{time:<{W_TIME}} "
-            f"{status:<{W_STATUS}}"
+            f"{ReservationStatus.emoji(row['status'])} "
+            f"{reservation_id:<{width_id}} "
+            f"{name:<{width_name}} "
+            f"{row['car_number']:<{width_plate}} "
+            f"{SpaceType.label(row['space_type']):<{width_type}} "
+            f"{time_text:<{width_time}} "
+            f"{row['status'].upper():<{width_status}}"
         )
 
         if row["admin_comment"]:
-            print(f"  {'':>{W_ID + 4}}Note: {row['admin_comment']}")
+            print(
+                f"  {'':>{width_id + 4}}"
+                f"Note: {row['admin_comment']}"
+            )
 
     print("─" * len(header))
     print(f"  Total: {len(rows)} reservation(s)")
 
+
 def show_summary() -> None:
-    with get_connection() as conn:
-        counts = {
-            s: conn.execute(
-                "SELECT COUNT(*) FROM reservations WHERE status = ?", (s,)
-            ).fetchone()[0]
-            for s in ReservationStatus.ALL
-        }
-        total_spaces = conn.execute(
-            "SELECT COUNT(*) FROM parking_spaces WHERE is_active = 1"
-        ).fetchone()[0]
+    counts = get_reservation_status_counts()
+    capacity_rows = get_current_space_summary()
+    total_spaces = sum(
+        row["total_spaces"]
+        for row in capacity_rows
+    )
 
     print("\n📈 Summary")
     print("─" * 55)
-    print(f"  Total active spaces : {total_spaces}")
-    print(f"  Reservations        : ", end="")
-    parts = [f"{s}: {counts[s]}" for s in ReservationStatus.ALL if counts[s] > 0]
+    print(f"  Total spaces : {total_spaces}")
+    print("  Reservations: ", end="")
+
+    parts = [
+        f"{status}: {counts[status]}"
+        for status in ReservationStatus.ALL
+        if counts[status] > 0
+    ]
+
     print(" | ".join(parts) if parts else "none")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Show parking info")
-    parser.add_argument(
-        "--reservations", action="store_true",
-        help="Show reservations table",
+    parser = argparse.ArgumentParser(
+        description="Show LC Parking information"
     )
+
     parser.add_argument(
-        "--status", type=str, default=None,
-        choices=["all"] + ReservationStatus.ALL,
-        help="Filter reservations by status (also enables reservations table)",
+        "--reservations",
+        action="store_true",
+        help="Show reservation records.",
     )
+
+    parser.add_argument(
+        "--status",
+        type=str,
+        default=None,
+        choices=["all", *ReservationStatus.ALL],
+        help="Filter reservations by status.",
+    )
+
     args = parser.parse_args()
 
     print("=" * 55)
     print("  LC Parking — Current Status")
     print("=" * 55)
+    print(f"Current LC Parking time: {parking_now_text()}")
 
     show_summary()
     show_availability()
     show_pricing()
 
     if args.reservations or args.status is not None:
-        show_reservations(status_filter=args.status or "all")
+        show_reservations(
+            status_filter=args.status or "all"
+        )
 
     print()
 
