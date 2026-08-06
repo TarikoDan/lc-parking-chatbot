@@ -28,10 +28,17 @@ from agents.tools.sql_tools import (
     get_own_reservation,
     cancel_reservation,
 )
-from agents.promts.prompt_guard import SYSTEM_PROMPT
+from agents.prompts.prompt_guard import SYSTEM_PROMPT
 
 load_dotenv()
 MAX_AGENT_ITERATIONS = int(os.getenv("MAX_AGENT_ITERATIONS", "3"))
+
+CUSTOMER_AGENT_FALLBACK = (
+    "I'm having trouble processing your request. "
+    "Please try rephrasing or contact support@lc-parking.com."
+)
+
+
 # ---------------------------------------------------------------------------
 # Tools registry
 # ---------------------------------------------------------------------------
@@ -95,11 +102,11 @@ def execute_tool_calls(ai_message: AIMessage) -> list[ToolMessage]:
             content = f"Error: tool '{tool_name}' not found."
         else:
             try:
-                content = tool.invoke(tool_args)
+                content = str(tool.invoke(tool_args))
             except Exception as e:
                 content = f"Error executing {tool_name}: {str(e)}"
 
-        results.append(ToolMessage(content=str(content), tool_call_id=tool_id))
+        results.append(ToolMessage(content=content, tool_call_id=tool_id))
 
     return results
 
@@ -107,16 +114,28 @@ def execute_tool_calls(ai_message: AIMessage) -> list[ToolMessage]:
 # ---------------------------------------------------------------------------
 # Format messages for LLM call
 # ---------------------------------------------------------------------------
-def _format_messages(
+def _format_initial_messages(
         user_message: str,
         history: list[BaseMessage],
 ) -> list[BaseMessage]:
-    """Formats history + user input into prompt messages for the LLM."""
+    """Formats history + user input into initial prompt messages for the LLM."""
     prompt = build_prompt()
     return prompt.format_messages(
         history=history,
         input=user_message,
     )
+
+
+def _fallback_history(
+    history: list[BaseMessage],
+    history_additions: list[BaseMessage],
+) -> list[BaseMessage]:
+    """Create a safe final history after agent or provider failure."""
+    return [
+        *history,
+        *history_additions,
+        AIMessage(content=CUSTOMER_AGENT_FALLBACK),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -132,48 +151,66 @@ def stream_chat(
     Returns (via StopIteration.value):
         list[BaseMessage] — updated history including this exchange.
     """
-    messages = list(history)
+    messages = _format_initial_messages(
+        user_message=user_message,
+        history=list(history),
+    )
     history_additions: list[BaseMessage] = [HumanMessage(content=user_message)]
 
     for iteration in range(MAX_AGENT_ITERATIONS):
-        formatted = _format_messages(user_message, messages)
-
         aggregated: AIMessageChunk | None = None
-        text_holder = ""
 
-        for chunk in chat_model.stream(formatted):
-            if aggregated is None:
-                aggregated = chunk
-            else:
-                aggregated = aggregated + chunk
+        try:
+            for chunk in chat_model.stream(messages):
+                if aggregated is None:
+                    aggregated = chunk
+                else:
+                    aggregated = aggregated + chunk
 
-            if chunk.content:
-                text_holder += chunk.content
-                yield chunk.content
+                if chunk.content:
+                    yield str(chunk.content)
+
+        except Exception:
+            yield CUSTOMER_AGENT_FALLBACK
+
+            return _fallback_history(
+                history=history,
+                history_additions=history_additions,
+            )
+
+        if aggregated is None:
+            yield CUSTOMER_AGENT_FALLBACK
+
+            return _fallback_history(
+                history=history,
+                history_additions=history_additions,
+            )
 
         # After stream completes: inspect aggregated message
         final_ai_message = AIMessage(
-            content=aggregated.content if aggregated else "",
-            tool_calls=aggregated.tool_calls if aggregated else [],
+            content=aggregated.content,
+            tool_calls=aggregated.tool_calls,
         )
 
         if not final_ai_message.tool_calls:
+            if not final_ai_message.content:
+                final_ai_message = AIMessage(
+                    content=CUSTOMER_AGENT_FALLBACK
+                )
+                yield CUSTOMER_AGENT_FALLBACK
+
             history_additions.append(final_ai_message)
-            updated_history = list(history) + history_additions
-            return updated_history
+            return [*history, *history_additions,]
 
         tool_results = execute_tool_calls(final_ai_message)
         history_additions.append(final_ai_message)
         history_additions.extend(tool_results)
 
         # Feed tool results into messages for next LLM call
-        messages = messages + [final_ai_message] + tool_results
+        messages.extend([final_ai_message, *tool_results])
 
-    # Safety fallback
-    fallback = (
-        "I'm having trouble processing your request. "
-        "Please try rephrasing or contact support@lc-parking.com."
+    yield CUSTOMER_AGENT_FALLBACK
+    return _fallback_history(
+        history=history,
+        history_additions=history_additions,
     )
-    yield fallback
-    updated_history = list(history) + history_additions + [AIMessage(content=fallback)]
-    return updated_history

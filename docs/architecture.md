@@ -1,8 +1,8 @@
 # LC Parking Chatbot — Architecture Documentation
 
-## Stage 1: RAG System & Intelligent Chatbot
+## Stage 2: RAG Chatbot, Reservations & Human-in-the-Loop Admin Workflow
 
-**Version:** 1.0  
+**Version:** 2.0
 
 ---
 
@@ -29,6 +29,8 @@ The **LC Parking Chatbot** is an intelligent conversational assistant that helps
 - Receive human-administrator confirmation (HITL, Stage2)
 
 **Stage 1** delivers the foundational RAG-based chatbot with dual-database storage, a Streamlit web interface, data protection guardrails, and a RAG evaluation framework.
+
+**Stage 2** adds an authenticated Human-in-the-Loop (HITL) admin workflow for controlled approval and rejection of reservations.
 
 ### Core Capabilities
 
@@ -87,7 +89,7 @@ The **LC Parking Chatbot** is an intelligent conversational assistant that helps
 **File:** `agents/rag_agent.py`
 
 The core agentic loop is built on **LangChain's** Agent with:
-- **LLM:** OpenAI GPT-4o 
+- **LLM:** Configured through `OPENAI_CHAT_MODEL` (default: `gpt-5-nano`)
 - **Memory:** Conversation buffer memory for multi-turn context
 - **Tool dispatch:** Agent autonomously selects between `rag_tool` and `sql_tools` based on the query
 - **Prompt:** Injected system prompt from `prompt_guard.py` with embedded guardrail rules
@@ -137,7 +139,7 @@ The agent follows a **ReAct-style loop**:
 | get_availability | SQL | Public | Counts free spaces for a time window |
 | create_reservation | SQL | Write | INSERTs a new reservation; returns UUID |
 | get_own_reservation | SQL | Scoped | SELECT by reservation_id + car_number |
-
+| cancel_reservation | SQL | Scoped write | Cancels the owner's pending reservation using reservation_id + car_number |
 
 **Database Tables (SQLite — `data/sqlite/parking.db`):**
 
@@ -180,6 +182,31 @@ The system prompt explicitly instructs the LLM to:
 
 ---
 
+### 3.6 Admin HITL Agent
+
+**File:** `agents/hitl_agent.py`
+
+The admin assistant supports operational analysis and controlled batch actions.
+
+The LLM can:
+- List and analyse pending reservations
+- Inspect reservation details and compatible available spaces
+- Review capacity
+- Stage bulk approval or rejection proposals
+
+The LLM cannot directly modify reservations.
+
+Workflow:
+```text
+Admin instruction
+→ read-only analysis tools
+→ proposal staging
+→ Admin employs 'Apply' or 'Reject'
+→ deterministic SQL write tool executes only after Apply
+```
+Bulk approval and rejection actions are executed only from the authenticated
+Admin dashboard. A staged proposal does not modify the database.
+
 ## 4. Data Architecture
 
 ### 4.1 Data Classification
@@ -218,7 +245,7 @@ Parking Data
 ## 5. Information Flow
 
 ### User Query Flow
-```commandline
+```text
 User Input (Streamlit chat)
 │
 ▼
@@ -229,12 +256,11 @@ rag_agent.run(user_message)
 │
 ├──[knowledge query]──▶ rag_tool ──▶ Vector store search ──▶ top-k chunks
 │ │
-└──[data query]────────▶ sql_tools ──▶ SQLite query ──────▶ structured result
+│ └──[data query]────────▶ sql_tools ──▶ SQLite query ──────▶ structured result
+▼
+LLM synthesizes answer using tool results
 │
-LLM synthesizes answer
-│
-Prompt guard filters output
-│
+▼
 Streamed response to user
 ```
 
@@ -242,31 +268,50 @@ Streamed response to user
 ```PDF files → PyPDFLoader → Text Splitter → OpenAI Embeddings → ChromaDB persist```
 
 ### Reservation Flow
-```commandline
+```text
 User provides: name, space type, date/time
 │
 ▼
-Agent calls create_reservation tool
+Agent checks availability
 │
 ▼
-SQLite INSERT into reservations table
+User provides name and vehicle plate
 │
 ▼
-Confirmation returned to user
+Agent shows reservation summary and requests confirmation
+│
+▼
+Agent calls create_reservation
+│
+▼
+Tool validates future interval and performs a final capacity check
+│
+▼
+SQL creates a pending reservation
+│
+▼
+User receives reservation ID/reference
 ```
+### Reservation Approval Communication
 
+1. The user submits a reservation request through the chatbot.
+2. The system stores it as a pending reservation.
+3. The authenticated admin reviews it in the Admin Dashboard.
+4. The admin approves or rejects the request and may include a
+   user-facing comment.
+5. The user retrieves the final decision through the chatbot using the
+   reservation reference and car plate.
 ---
 
 ## 6. Security Design
 
-| Threat | Mitigation |
-|--------|------------|
+| Threat | Mitigation                                                                          |
+|--------|-------------------------------------------------------------------------------------|
 | User A accessing User B's reservation | SQL queries scoped by user identifier; system prompt forbids cross-user data access |
-| Prompt injection attacks | System prompt guardrails via `prompt_guard.py` |
-| PII leakage via vector search | Reservation/user data never written to ChromaDB |
-| Unauthorized admin access | Password authentication on Admin page |
-| Sensitive data in LLM context | System prompt instructs LLM not to repeat or expose raw DB content |
-
+| Prompt injection attacks | System-prompt rules plus restricted tool inventory |
+| Customer reservation privacy | Lookup and cancellation require reservation_id + car_number |
+| Unauthorized reservation writes | Customer tools are scoped; admin bulk writes require dashboard confirmation |
+| Admin bulk-action safety | HITL agent can stage proposals only; dashboard Apply action executes deterministic write tools |
 ---
 
 ## 7. Evaluation Framework
@@ -276,8 +321,9 @@ Confirmation returned to user
 | `evaluation/run_eval.py` | Main evaluation runner |
 | `evaluation/eval_dataset.json` | Ground-truth QA pairs for evaluation |
 | `tests/test_rag.py` | RAG retrieval unit tests |
-| `tests/test_agents.py` | Agent behavior integration tests |
 | `tests/test_db.py` | Database layer tests |
+| `tests/test_sql_tools.py` | Unit tests for customer-facing SQL tools |
+| `tests/test_hitl_agent.py` | HITL proposal and admin-agent safety tests |
 | `scripts/inspect_chunking.py` | Chunk quality inspection utility |
 | `scripts/query_parking_knowledge.py` | Manual knowledge base query tool |
 
@@ -301,26 +347,19 @@ Confirmation returned to user
 lc-parking-chatbot/
 ├── agents/
 │ ├── rag_agent.py # Main agentic loop (LLM + tools + memory)
+│ ├── hitl_agent.py # Admin operations assistant (HITL)
 │ ├── tools/
 │ │ ├── rag_tool.py # Knowledge base search tool
-│ │ └── sql_tools.py # Reservation & pricing SQL tools
+│ │ ├── sql_tools.py # Reservation & pricing SQL tools
+│ │ └── hitl_tools.py # HITL agent tools
 │ └── prompts/
-│ └── prompt_guard.py # System prompt + guardrail rules
+│   └── prompt_guard.py # System prompt + guardrail rules
 │
 ├── app/
 │ ├── main.py # Landing page (Streamlit entry point)
 │ └── pages/
-│ ├── 1_Chat.py # User chat interface
-│ └── 2_Admin.py # Password-protected admin dashboard
-│
-├── rag/
-│ ├── ingest.py # PDF → ChromaDB ingestion pipeline
-│ ├── retriever.py # MMR retriever wrapper
-│ └── embeddings.py # OpenAI embeddings configuration
-│
-├── db/
-│ ├── models.py # SQLAlchemy models / SQLite schema
-│ └── seed.py # Demo data seeder
+│   ├── 1_Chat.py # User chat interface
+│   └── 2_Admin.py # Password-protected admin dashboard
 │
 ├── config/
 │ └── settings.py # Domain constants (k, chunk size, etc.)
@@ -329,23 +368,43 @@ lc-parking-chatbot/
 │ ├── parking_knowledge/ # Source PDF files
 │ ├── vector_store/ # ChromaDB persistent storage
 │ └── sqlite/
-│ └── parking.db # SQLite database file
+│   └── parking.db # SQLite database file
+│
+├── db/
+│ ├── models.py # SQLite3 models / SQLite schema
+│ ├── repositories.py # Central SQLite repository layer
+│ └── seed.py # Demo data seeder
+│
+├── docs/
+│ └── architecture.md
+│
+├── evaluation/
+│ ├── run_eval.py # RAGAS evaluation runner
+│ └── eval_dataset.json # Ground-truth QA pairs
+│
+├── rag/
+│ ├── ingest.py # PDF → ChromaDB ingestion pipeline
+│ ├── retriever.py # MMR retriever wrapper
+│ └── embeddings.py # OpenAI embeddings configuration
 │
 ├── scripts/
 │ ├── init_sql_db.py # Initialize SQLite DB
 │ ├── ingest_parking_knowledge.py # Run PDF ingestion
 │ ├── inspect_chunking.py # Debug chunk quality
 │ ├── query_parking_knowledge.py # Manual knowledge base queries
-│ └── show_parking_info.py # Display parking data utility
+│ ├── show_parking_info.py # Display parking data utility
+│ ├── run_chat.py # Simulates conversation experience
+│ └── run_hitl.py # Debug script for the HITL agent
 │
 ├── tests/
 │ ├── test_rag.py # RAG retrieval tests
-│ ├── test_agents.py # Agent behavior tests
-│ └── test_db.py # Database layer tests
+│ ├── test_sql_tools.py # Unit tests for client-facing SQL tools
+│ ├── test_hitl_agent.py # Unit tests for the HITL admin agent
+│ ├── test_db.py # Database layer tests
+│ └── test_time_utils.py # Tests for shared time helpers
 │
-├── evaluation/
-│ ├── run_eval.py # RAGAS evaluation runner
-│ └── eval_dataset.json # Ground-truth QA pairs
+├── utils/
+│ └── time_utils.py # Shared time helpers
 │
 ├── .env.example # Config template (API keys, paths)
 ├── requirements.txt # Python dependencies

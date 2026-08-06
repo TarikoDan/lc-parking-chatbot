@@ -41,10 +41,6 @@ if "session_id" not in st.session_state:
 if "messages" not in st.session_state:
     st.session_state.messages = []  # list[BaseMessage]
 
-if "chat_model" not in st.session_state:
-    with st.spinner("Loading chatbot..."):
-        st.session_state.chat_model = build_chat_model()
-
 
 # ---------------------------------------------------------------------------
 # Cached model — build once per app session

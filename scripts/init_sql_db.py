@@ -1,10 +1,9 @@
 """
-One-time setup script.
-Run this before starting the application.
+Database initialization script.
 
 Usage:
-    python scripts/init_sql_db.py            # init + seed
-    python scripts/init_sql_db.py --reset    # DROP all data, re-init, re-seed
+    python scripts/init_sql_db.py
+    python scripts/init_sql_db.py --reset
 """
 
 import os
@@ -16,48 +15,33 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from db.models import init_db, get_connection, DB_PATH
+from db.models import init_db, DB_PATH, reset_db
+from db.repositories import get_current_space_summary
 from db.seed import seed_all
 
 
-def reset_db() -> None:
-    """
-    Drops all tables and views, when schema changes require a clean slate.
-    """
-    print("⚠️  Resetting database (all data will be lost)...")
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("DROP VIEW  IF EXISTS availability_summary")
-        cursor.execute("DROP TABLE IF EXISTS reservations")
-        cursor.execute("DROP TABLE IF EXISTS pricing")
-        cursor.execute("DROP TABLE IF EXISTS parking_spaces")
-        conn.commit()
-    print("✅ All tables dropped.")
-
-
 def verify_db() -> None:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-
-        space_count = cursor.execute(
-            "SELECT COUNT(*) FROM parking_spaces"
-        ).fetchone()[0]
-
-        pricing_count = cursor.execute(
-            "SELECT COUNT(*) FROM pricing"
-        ).fetchone()[0]
-
-        availability = cursor.execute(
-            "SELECT zone, space_type, total_spaces FROM availability_summary"
-        ).fetchall()
+    """Print seeded capacity information."""
+    rows = get_current_space_summary()
 
     print("\n🔍 Verification:")
-    print(f"   parking_spaces rows : {space_count}")
-    print(f"   pricing rows        : {pricing_count}")
-    print(f"   availability_summary:")
-    for row in availability:
-        print(f"     Zone {row['zone']} | {row['space_type']:15s} | "
-              f"{row['total_spaces']} total spaces")
+
+    if not rows:
+        print("   No parking spaces found.")
+        return
+
+    total_spaces = sum(row["total_spaces"] for row in rows)
+
+    print(f"   parking_spaces rows : {total_spaces}")
+    print("   Current physical capacity:")
+
+    for row in rows:
+        print(
+            f"     Zone {row['zone']} | "
+            f"Level {row['level']} | "
+            f"{row['space_type']:15s} | "
+            f"{row['total_spaces']} total spaces"
+        )
 
 
 def main() -> None:
@@ -70,7 +54,9 @@ def main() -> None:
     print()
 
     if reset_flag:
+        print("⚠️  Resetting database (all data will be lost)...")
         reset_db()
+        print("✅ All tables dropped.")
 
     print("📦 Initializing schema...")
     init_db()
