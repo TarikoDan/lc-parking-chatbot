@@ -23,7 +23,7 @@ from db.repositories import (
     BulkOperationResult,
     OperationResult,
     approve_reservation as approve_reservation_operation,
-    bulk_approve_reservations,
+    bulk_approve_reservations as bulk_approve_reservations_operation,
     bulk_reject_reservations,
     get_available_spaces_for_reservation as load_available_spaces,
     get_capacity_summary as load_capacity_summary,
@@ -74,6 +74,40 @@ def _format_bulk_result(result: BulkOperationResult) -> str:
         lines.append(f"{prefix} {outcome.message}")
 
     return "\n".join(lines)
+
+
+def execute_single_approval(
+        *,
+        reservation_id: str,
+        space_code: str,
+        admin_comment: str = "",
+) -> OperationResult:
+    """
+    Execute single deterministic transact Db approval.
+    """
+    return approve_reservation_operation(
+        reservation_id=reservation_id,
+        space_code=space_code,
+        admin_comment=admin_comment,
+    )
+
+
+def execute_bulk_approval(
+        *,
+        reservation_ids: list[str],
+        preferred_zones: str = "",
+        excluded_levels: str = "",
+        admin_comment: str = "",
+) -> BulkOperationResult:
+    """
+    Execute deterministic transact Db bulk approval.
+    """
+    return bulk_approve_reservations_operation(
+        reservation_ids=reservation_ids,
+        preferred_zones=_parse_sequence(preferred_zones, uppercase=True, ),
+        excluded_levels=_parse_sequence(excluded_levels, uppercase=False, ),
+        admin_comment=admin_comment,
+    )
 
 
 @tool
@@ -226,7 +260,7 @@ def approve_reservation(
         admin_comment: str = "",
 ) -> str:
     """Approve one pending reservation and assign a compatible space."""
-    result = approve_reservation_operation(
+    result = execute_single_approval(
         reservation_id=reservation_id,
         space_code=space_code,
         admin_comment=admin_comment,
@@ -260,16 +294,10 @@ def bulk_approve_pending_reservations(
     if not reservation_ids:
         return "No reservation IDs were provided; nothing was approved."
 
-    result = bulk_approve_reservations(
+    result = execute_bulk_approval(
         reservation_ids=reservation_ids,
-        preferred_zones=_parse_sequence(
-            preferred_zones,
-            uppercase=True,
-        ),
-        excluded_levels=_parse_sequence(
-            excluded_levels,
-            uppercase=False,
-        ),
+        preferred_zones=preferred_zones,
+        excluded_levels=excluded_levels,
         admin_comment=admin_comment,
     )
 

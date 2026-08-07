@@ -13,12 +13,41 @@ How to update:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 
 # =============================================================================
 # Domain Constants
 # =============================================================================
 PARKING_TIMEZONE = "Europe/Kyiv"
+
+# =============================================================================
+# MCP approval-record storage
+# =============================================================================
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _resolve_project_path(value: str) -> Path:
+    """Resolve an environment path relative to the project root."""
+    path = Path(value).expanduser()
+
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+
+    return path.resolve()
+
+
+MCP_APPROVAL_RECORDS_DIR = _resolve_project_path(
+    os.getenv(
+        "MCP_APPROVAL_RECORDS_DIR",
+        "data/mcp_approval_records",
+    )
+)
+
+MCP_FILESYSTEM_SERVER_COMMAND = "npx"
+MCP_FILESYSTEM_SERVER_PACKAGE = "@modelcontextprotocol/server-filesystem"
+MCP_FILESYSTEM_WRITE_TOOL = "write_file"
 
 
 class SpaceType:

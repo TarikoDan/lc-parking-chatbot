@@ -13,6 +13,9 @@ langchain-community==0.3.31
 # ── LangGraph (v1.x — agentic orchestration) ──────────────────────────────────
 langgraph>=1.0.10
 
+# ── MCP integration ───────────────────────────────────────────────────────────
+langchain-mcp-adapters>=0.3.0
+
 # ── Vector Database — Chroma standalone partner package ───────────────────────
 langchain-chroma>=1.1.0
 chromadb>=1.5.9

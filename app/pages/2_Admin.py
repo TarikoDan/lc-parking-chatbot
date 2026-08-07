@@ -27,10 +27,14 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 load_dotenv()
 
 from agents.hitl_agent import build_hitl_model, run_admin_assistant
+from agents.mcp_agent import (
+    format_recording_results,
+    process_approved_reservations,
+)
 from agents.tools.hitl_tools import (
-    approve_reservation,
-    bulk_approve_pending_reservations,
     bulk_reject_pending_reservations,
+    execute_bulk_approval,
+    execute_single_approval,
     reject_reservation,
 )
 from config.settings import ReservationStatus, SpaceType
@@ -65,6 +69,35 @@ def get_available_space_codes(reservation: dict[str, object]) -> list[str]:
         return []
 
     return [space["space_code"] for space in spaces]
+
+
+def format_bulk_approval_result(result) -> str:
+    """Format structured deterministic bulk-approval outcomes."""
+    lines = [
+        "Bulk approval complete: "
+        f"{result.succeeded} succeeded, {result.skipped} skipped."
+    ]
+
+    for outcome in result.outcomes:
+        prefix = "✅" if outcome.success else "⚠️"
+        lines.append(f"{prefix} {outcome.message}")
+
+    return "\n".join(lines)
+
+
+def approval_flash_kind(
+        *,
+        approval_succeeded: bool,
+        all_records_succeeded: bool,
+) -> str:
+    """Choose a dashboard message kind for SQL + MCP workflow outcomes."""
+    if not approval_succeeded:
+        return "error"
+
+    if not all_records_succeeded:
+        return "warning"
+
+    return "success"
 
 
 def load_reservations(
@@ -267,13 +300,42 @@ if proposal:
                 try:
                     with st.spinner("Applying confirmed action..."):
                         if proposal.action == "bulk_approve":
-                            result = bulk_approve_pending_reservations.invoke(
-                                proposal.tool_kwargs()
+                            approval_result = execute_bulk_approval(
+                                **proposal.tool_kwargs()
                             )
+
+                            successful_ids = [
+                                outcome.reservation_id
+                                for outcome in approval_result.outcomes
+                                if outcome.success
+                            ]
+
+                            recording_results = process_approved_reservations(
+                                successful_ids
+                            )
+
+                            result = "\n\n".join(
+                                [
+                                    format_bulk_approval_result(approval_result),
+                                    format_recording_results(recording_results),
+                                ]
+                            )
+
+                            all_records_succeeded = (
+                                    0 < approval_result.succeeded == len(recording_results)
+                                    and all(item.success for item in recording_results)
+                            )
+
+                            flash_kind = approval_flash_kind(
+                                approval_succeeded=approval_result.succeeded > 0,
+                                all_records_succeeded=all_records_succeeded,
+                            )
+
                         else:
                             result = bulk_reject_pending_reservations.invoke(
                                 proposal.tool_kwargs()
                             )
+                            flash_kind = "warning"
 
                     st.session_state.admin_messages.append(
                         AIMessage(
@@ -286,7 +348,7 @@ if proposal:
 
                     st.session_state.pending_hitl_proposal = None
                     st.session_state.admin_flash_message = {
-                        "kind": "success",
+                        "kind": flash_kind,
                         "content": str(result),
                     }
                     st.rerun()
@@ -344,6 +406,7 @@ else:
 
 st.divider()
 
+# Manual approval execution
 # 1. Create a columns layout to align the header and the toggle switch
 header_col, toggle_col = st.columns([3, 1])
 with header_col:
@@ -481,18 +544,42 @@ if show_management:
                                     disabled=selected_space is None,
                                     use_container_width=True,
                             ):
-                                result = approve_reservation.invoke(
-                                    {
-                                        "reservation_id": reservation_id,
-                                        "space_code": selected_space,
-                                        "admin_comment": comment,
-                                    }
+                                approval_result = execute_single_approval(
+                                    reservation_id=reservation_id,
+                                    space_code=selected_space,
+                                    admin_comment=comment,
+                                )
+
+                                recording_results = []
+
+                                if approval_result.success:
+                                    recording_results = process_approved_reservations(
+                                        [approval_result.reservation_id]
+                                    )
+
+                                sql_prefix = ("✅" if approval_result.success else "⚠️")
+
+                                result = "\n\n".join(
+                                    [
+                                        f"{sql_prefix} {approval_result.message}",
+                                        format_recording_results(recording_results),
+                                    ]
+                                )
+
+                                all_records_succeeded = (
+                                        approval_result.success
+                                        and len(recording_results) == 1
+                                        and recording_results[0].success
                                 )
 
                                 st.session_state.admin_flash_message = {
-                                    "kind": "success",
-                                    "content": str(result),
+                                    "kind": approval_flash_kind(
+                                        approval_succeeded=approval_result.success,
+                                        all_records_succeeded=all_records_succeeded,
+                                    ),
+                                    "content": result,
                                 }
+
                                 st.rerun()
 
                         with reject_column:

@@ -1,0 +1,28 @@
+{
+  "name": "lc-parking-chatbot",
+  "version": "1.0.0",
+  "description": "An intelligent parking space reservation chatbot built with LangChain, LangGraph, RAG, and Streamlit.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs",
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TarikoDan/lc-parking-chatbot.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/TarikoDan/lc-parking-chatbot/issues"
+  },
+  "homepage": "https://github.com/TarikoDan/lc-parking-chatbot#readme",
+  "dependencies": {
+    "@modelcontextprotocol/server-filesystem": "2026.7.10"
+  }
+}

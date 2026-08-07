@@ -177,6 +177,7 @@ class TestHitlToolSafety:
             "reject_reservation",
             "bulk_approve_pending_reservations",
             "bulk_reject_pending_reservations",
+            "write_file",
         }
 
         assert tool_names.isdisjoint(forbidden_tools)
