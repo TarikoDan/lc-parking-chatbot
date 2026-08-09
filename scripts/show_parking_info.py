@@ -1,11 +1,14 @@
 """
-Debug script: prints parking capacity, pricing, and reservations.
+Debug script: prints parking capacity, pricing, reservations, and MCP record
+storage status.
 
 Usage:
     python scripts/show_parking_info.py
     python scripts/show_parking_info.py --reservations
     python scripts/show_parking_info.py --status pending
 """
+
+from __future__ import annotations
 
 import argparse
 import os
@@ -24,6 +27,9 @@ from db.repositories import (
     get_reservation_status_counts,
     list_prices,
     list_reservations,
+)
+from mcp_integration.approval_records import (
+    find_existing_record_files,
 )
 from utils.time_utils import parking_now_text
 
@@ -80,6 +86,41 @@ def show_pricing() -> None:
         )
 
 
+def _format_updated_at(value: str) -> str:
+    return datetime.fromisoformat(value).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+def _get_file_stored_text(
+    reservation_id: str,
+    status: str,
+) -> str:
+    """
+    Return MCP approval-record debug information.
+    """
+    files = find_existing_record_files(reservation_id)
+
+    if not files:
+        if status == ReservationStatus.APPROVED:
+            return "MISSING"
+
+        return "—"
+
+    filenames = ", ".join(
+        path.name
+        for path in files
+    )
+
+    if len(files) > 1:
+        return f"DUPLICATE ({len(files)}): {filenames}"
+
+    if status != ReservationStatus.APPROVED:
+        return f"UNEXPECTED: {filenames}"
+
+    return filenames
+
+
 def show_reservations(status_filter: str = "all") -> None:
     title = "\n📋 Reservations"
 
@@ -102,6 +143,8 @@ def show_reservations(status_filter: str = "all") -> None:
     width_type = 18
     width_time = 26
     width_status = 10
+    width_updated_at = 19
+    width_file_stored = 62
 
     header = (
         f"  {'ID':<{width_id}} "
@@ -109,7 +152,9 @@ def show_reservations(status_filter: str = "all") -> None:
         f"{'Plate':<{width_plate}} "
         f"{'Type':<{width_type}} "
         f"{'Date        Time':<{width_time}} "
-        f"{'Status':<{width_status}}"
+        f"{'Status':<{width_status}} "
+        f"{'Updated At':<{width_updated_at}} "
+        f"{'File Stored (MCP filename)':<{width_file_stored}}"
     )
 
     print("─" * len(header))
@@ -117,24 +162,31 @@ def show_reservations(status_filter: str = "all") -> None:
     print("─" * len(header))
 
     for row in rows:
-        start = datetime.fromisoformat(row["start_datetime"])
-        end = datetime.fromisoformat(row["end_datetime"])
-
-        reservation_id = f"[{row['reservation_id'][:8].upper()}]"
+        start = datetime.fromisoformat(str(row["start_datetime"]))
+        end = datetime.fromisoformat(str(row["end_datetime"]))
+        reservation_id = str(row["reservation_id"])
+        reservation_reference = f"[{reservation_id[:8].upper()}]"
         name = f"{row['first_name']} {row['last_name']}"
         time_text = (
             f"{start.strftime('%d %b %Y %H:%M')}–"
             f"{end.strftime('%H:%M')}"
         )
+        updated_at = _format_updated_at(str(row["updated_at"]))
+        file_stored = _get_file_stored_text(
+            reservation_id=reservation_id,
+            status=str(row["status"]),
+        )
 
         print(
-            f"{ReservationStatus.emoji(row['status'])} "
-            f"{reservation_id:<{width_id}} "
+            f"{ReservationStatus.emoji(str(row['status']))} "
+            f"{reservation_reference:<{width_id}} "
             f"{name:<{width_name}} "
-            f"{row['car_number']:<{width_plate}} "
-            f"{SpaceType.label(row['space_type']):<{width_type}} "
+            f"{str(row['car_number']):<{width_plate}} "
+            f"{SpaceType.label(str(row['space_type'])):<{width_type}} "
             f"{time_text:<{width_time}} "
-            f"{row['status'].upper():<{width_status}}"
+            f"{str(row['status']).upper():<{width_status}} "
+            f"{updated_at:<{width_updated_at}} "
+            f"{file_stored:<{width_file_stored}}"
         )
 
         if row["admin_comment"]:
@@ -148,6 +200,7 @@ def show_reservations(status_filter: str = "all") -> None:
 
 
 def show_summary() -> None:
+    """Print parking-space and reservation-status totals."""
     counts = get_reservation_status_counts()
     capacity_rows = get_current_space_summary()
     total_spaces = sum(

@@ -1,6 +1,6 @@
 # 🅿️ LC Parking Chatbot
 
-An intelligent parking space reservation chatbot built with LangChain, LangGraph, RAG, and Streamlit.
+An intelligent parking space reservation chatbot built with LangChain, RAG, MCP, and Streamlit.
 
 ## 🔗 Repository
 
@@ -12,6 +12,8 @@ https://github.com/TarikoDan/lc-parking-chatbot
 - **Framework:** LangChain + LangGraph
 - **Vector DB:** ChromaDB
 - **SQL Database:** SQLite
+- **MCP**: @modelcontextprotocol/server-filesystem
+- **MCP** Python Client: langchain-mcp-adapters
 - **UI:** Streamlit
 - **Evaluation:** RAGAS
 
@@ -23,6 +25,7 @@ _(see docs/architecture.md)_
 ### 1. Prerequisites
 - Python 3.11
 - OpenAI API key
+- Node.js and npm
 
 ### 2. Setup
 ```bash
@@ -36,6 +39,8 @@ python -m venv .venv
 source .venv/bin/activate
 
 pip install -r requirements.txt
+npm ci
+
 cp .env.example .env
 # Edit .env and add your API_KEYs
 ```
@@ -48,7 +53,16 @@ python scripts/init_sql_db.py
 python scripts/ingest_parking_knowledge.py
 ```
 
-### 4. Run the Application
+### 4. MCP
+```bash
+# Normal unit/component tests.
+pytest -m "not mcp_integration" -v
+
+# Local filesystem MCP integration test.
+pytest -m mcp_integration -v
+```
+
+### 5. Run the Application
 ```bash
 streamlit run app/main.py
 ```

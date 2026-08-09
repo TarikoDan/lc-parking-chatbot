@@ -7,6 +7,7 @@ __pycache__/
 dist/
 build/
 .eggs/
+node_modules/
 
 # Virtual environment
 .venv/
@@ -19,6 +20,8 @@ env/
 # Data — generated at runtime, not tracked
 data/vector_store/*
 data/sqlite/parking.db
+data/mcp_approval_records/*
+!data/mcp_approval_records/.gitkeep
 
 # IDE
 .idea/
