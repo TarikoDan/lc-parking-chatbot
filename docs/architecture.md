@@ -1,8 +1,8 @@
 # LC Parking Chatbot — Architecture Documentation
 
-## Stage 2: RAG Chatbot, Reservations & Human-in-the-Loop Admin Workflow
+## Stage 3: RAG Chatbot, Reservations, HITL Admin Workflow & storing reservation data with MCP server
 
-**Version:** 2.0
+**Version:** 3.0
 
 ---
 
@@ -14,7 +14,7 @@
 4. [Data Architecture](#4-data-architecture)
 5. [Information Flow](#5-information-flow)
 6. [Security Design](#6-security-design)
-7. [Evaluation Framework](#7-evaluation-framework)
+7. [Testing and Evaluation](#7-testing-and-evaluation)
 8. [Directory Structure Reference](#8-directory-structure-reference)
 9. [Setup & Initialization & Run](#9-setup--initialization--run)
 
@@ -32,15 +32,20 @@ The **LC Parking Chatbot** is an intelligent conversational assistant that helps
 
 **Stage 2** adds an authenticated Human-in-the-Loop (HITL) admin workflow for controlled approval and rejection of reservations.
 
+**Stage 3** adds a separate MCP reservation-recording component. 
+Once admin approves a reservation, the MCP agent records the approved reservation through a local filesystem MCP server.
+
+
 ### Core Capabilities
 
-| Capability | Description |
-|------------|-------------|
-| General information | Location, working hours, rules, EV charging, FAQ |
-| Availability check | Computed from active reservations in SQLite |
-| Reservation creation | Interactive multi-turn data collection |
-| Reservation status | User can check their own booking |
-
+| Capability             | Description |
+|------------------------|-------------|
+| General information    | Location, working hours, rules, EV charging, FAQ |
+| Availability check     | Computed from active reservations in SQLite |
+| Reservation creation   | Interactive multi-turn data collection |
+| Reservation status     | User can check their own booking |
+| HITL approval          | Authenticated admin can approve or reject pending reservations |
+| MCP approval recording | Every successfully approved reservation is recorded through the filesystem MCP server |
 ---
 ## 2. Technology Stack
 
@@ -58,6 +63,10 @@ The **LC Parking Chatbot** is an intelligent conversational assistant that helps
 | **Evaluation** | RAGAS                          | 0.3.9       |
 | **Testing** | pytest                         | 9.1.1   |
 | **Config** | python-dotenv                  | `.env` file                |
+| **MCP Server** | `@modelcontextprotocol/server-filesystem` | Local npm dependency |
+| **MCP Client Adapter** | `langchain-mcp-adapters` | Python MCP client integration |
+| **MCP Transport** | Local `stdio` | No HTTP endpoint or public network port |
+| **Node.js Runtime** | Node.js + npm | Required to run the filesystem MCP server |
 
 ---
 
@@ -145,11 +154,9 @@ The agent follows a **ReAct-style loop**:
 
 | Table | Description |
 |-------|-------------|
-| `parking_spaces` | Space IDs, types (standard/EV/disabled), status |
-| `pricing` | Rate tiers (hourly, daily, monthly) |
-| `working_hours` | Opening/closing times per day |
-| `reservations` | Reservation records (user, space, time, status) |
-
+| `parking_spaces` | Physical space code, zone, level, and space type |
+| `pricing` | Hourly rate, daily rate, optional EV kWh rate, currency, update timestamp |
+| `reservations` | Customer data, requested period, assigned space, status, timestamps, and admin comment |
 ---
 
 ### 3.5 Security & Guardrails
@@ -207,10 +214,52 @@ Admin instruction
 Bulk approval and rejection actions are executed only from the authenticated
 Admin dashboard. A staged proposal does not modify the database.
 
+
+### 3.7 Stage 3 MCP Approval Record Processing
+
+**Components:**
+
+| File | Responsibility |
+|------|----------------|
+| `agents/mcp_agent.py` | Deterministic post-approval processing component |
+| `mcp_integration/reservation_recording_service.py` | Loads approved reservations, validates data, prevents duplicate records, and coordinates storage |
+| `mcp_integration/filesystem_client.py` | Connects to the local filesystem MCP server through `langchain-mcp-adapters` |
+| `mcp_integration/approval_records.py` | Formats record content, validates IDs, and generates safe record paths |
+| `@modelcontextprotocol/server-filesystem` | Open-source MCP server that performs the filesystem write |
+
+The MCP component is not an LLM-powered agent. It is a deterministic service
+that processes reservation IDs only after a confirmed administrator approval.
+
+```text
+HITL agent
+→ stages approval proposal only
+→ administrator clicks Apply
+→ deterministic SQLite approval
+→ successful approved reservation ID(s)
+→ mcp_agent
+→ reservation recording service
+→ MCP filesystem client via stdio
+→ @modelcontextprotocol/server-filesystem
+→ data/mcp_approval_records/
+```
+
+Each approved reservation creates one deterministic file named:
+```text
+<approved_at>_<reservation_id>.txt
+```
+The file contains:
+```text
+Name | Car Number | Reservation Period | Approval Time
+```
+The MCP filesystem tool is not exposed to either customer or admin LLMs.
+Only deterministic application code invokes it after an administrator clicks
+Apply in the dashboard.
+
+
 ## 4. Data Architecture
 
 ### 4.1 Data Classification
-```commandline
+```text
 Parking Data
 ├── STATIC (ChromaDB / Vector Store)
 │ ├── General parking information
@@ -292,6 +341,35 @@ SQL creates a pending reservation
 ▼
 User receives reservation ID/reference
 ```
+
+### Confirmed Approval and MCP Recording Flow
+
+```text
+Admin confirms a pending approval
+│
+▼
+Dashboard calls deterministic SQL approval operation
+│
+├── Failed/skipped approval
+│   └── No MCP processing and no approval record file
+│
+└── Successful approval
+    │
+    ▼
+SQLite reservation status becomes approved
+updated_at is set to approval time
+    │
+    ▼
+MCP Agent process approved reservations(validates, store)
+    │
+    ▼
+MCPFilesystemClient communicates with local filesystem MCP server via stdio
+    │
+    ▼
+One timestamp-prefixed text file is stored in:
+data/mcp_approval_records/
+```
+
 ### Reservation Approval Communication
 
 1. The user submits a reservation request through the chatbot.
@@ -301,20 +379,25 @@ User receives reservation ID/reference
    user-facing comment.
 5. The user retrieves the final decision through the chatbot using the
    reservation reference and car plate.
+6. Approved reservation data stored to file
 ---
 
 ## 6. Security Design
 
-| Threat | Mitigation                                                                          |
-|--------|-------------------------------------------------------------------------------------|
-| User A accessing User B's reservation | SQL queries scoped by user identifier; system prompt forbids cross-user data access |
-| Prompt injection attacks | System-prompt rules plus restricted tool inventory |
-| Customer reservation privacy | Lookup and cancellation require reservation_id + car_number |
-| Unauthorized reservation writes | Customer tools are scoped; admin bulk writes require dashboard confirmation |
-| Admin bulk-action safety | HITL agent can stage proposals only; dashboard Apply action executes deterministic write tools |
+| Threat | Mitigation                                                                                       |
+|--------|--------------------------------------------------------------------------------------------------|
+| User A accessing User B's reservation | SQL queries scoped by user identifier; system prompt forbids cross-user data access              |
+| Prompt injection attacks | System-prompt rules plus restricted tool inventory                                               |
+| Customer reservation privacy | Lookup and cancellation require reservation_id + car_number                                      |
+| Unauthorized reservation writes | Customer tools are scoped; admin bulk writes require dashboard confirmation                      |
+| Admin bulk-action safety | HITL agent can stage proposals only; dashboard Apply action executes deterministic write tools   |
+| LLM-triggered file writing | Filesystem MCP tools are not exposed to customer or HITL LLMs                                    |
+| External access to MCP server | MCP server uses local `stdio` transport; no HTTP endpoint or network port is opened              |
+| Path traversal | Recording service writes only directly inside `data/mcp_approval_records/`                       |
+| MCP write failure | Reservation remains approved in Db; failure is reported; debug script identifies missing records |
 ---
 
-## 7. Evaluation Framework
+## 7. Testing and Evaluation
 
 | File | Role |
 |------|------|
@@ -343,11 +426,12 @@ User receives reservation ID/reference
 ---
 
 ## 8. Directory Structure Reference
-```commandline
+```text
 lc-parking-chatbot/
 ├── agents/
 │ ├── rag_agent.py # Main agentic loop (LLM + tools + memory)
 │ ├── hitl_agent.py # Admin operations assistant (HITL)
+│ ├── mcp_agent.py # post-approval processor (MCP)
 │ ├── tools/
 │ │ ├── rag_tool.py # Knowledge base search tool
 │ │ ├── sql_tools.py # Reservation & pricing SQL tools
@@ -365,6 +449,7 @@ lc-parking-chatbot/
 │ └── settings.py # Domain constants (k, chunk size, etc.)
 │
 ├── data/
+│ ├── mcp_approval_records/ # Reservation data storage
 │ ├── parking_knowledge/ # Source PDF files
 │ ├── vector_store/ # ChromaDB persistent storage
 │ └── sqlite/
@@ -382,6 +467,11 @@ lc-parking-chatbot/
 │ ├── run_eval.py # RAGAS evaluation runner
 │ └── eval_dataset.json # Ground-truth QA pairs
 │
+├── mcp_integration/
+│ ├── approval_records.py # Approval-record helpers
+│ ├── filesystem_client.py # local filesystem MCP client
+│ └── reservation_recording_service.py 
+│
 ├── rag/
 │ ├── ingest.py # PDF → ChromaDB ingestion pipeline
 │ ├── retriever.py # MMR retriever wrapper
@@ -394,20 +484,27 @@ lc-parking-chatbot/
 │ ├── query_parking_knowledge.py # Manual knowledge base queries
 │ ├── show_parking_info.py # Display parking data utility
 │ ├── run_chat.py # Simulates conversation experience
-│ └── run_hitl.py # Debug script for the HITL agent
+│ ├── run_hitl.py # Debug script for the HITL agent
+│ └── find_missing_mcp_approval_records.py # Debug script for approval_records
 │
 ├── tests/
 │ ├── test_rag.py # RAG retrieval tests
 │ ├── test_sql_tools.py # Unit tests for client-facing SQL tools
 │ ├── test_hitl_agent.py # Unit tests for the HITL admin agent
 │ ├── test_db.py # Database layer tests
-│ └── test_time_utils.py # Tests for shared time helpers
+│ ├── test_time_utils.py # Tests for shared time helpers
+│ ├── test_approval_records.py # Unit tests for record content
+│ └── test_mcp_filesystem_client_integration.py # MCP filesystem integration test 
 │
 ├── utils/
 │ └── time_utils.py # Shared time helpers
 │
 ├── .env.example # Config template (API keys, paths)
 ├── requirements.txt # Python dependencies
+├── .gitignore
+├── package.json
+├── package-lock.json
+├── pytest.ini
 └── README.md # Project documentation
 ```
 
@@ -420,6 +517,12 @@ lc-parking-chatbot/
 pip install -r requirements.txt
 cp .env.example .env
 # Edit .env: set OPENAI_API_KEY and other config
+```
+
+### Install MCP Filesystem Server
+The project uses the locally installed open-source filesystem MCP server.
+```bash
+npm ci
 ```
 
 ### Initialize Databases
@@ -438,10 +541,16 @@ streamlit run app/main.py
 
 ### Run Tests & Evaluation
 ```bash
-# Unit and integration tests
-pytest tests/
+# Run all tests, including real MCP tests when the server is installed.
+pytest -v
 
-# RAG evaluation (RAGAS metrics)
+# Run tests without launching the real MCP server.
+pytest -m "not mcp_integration" -v
+
+# Run real local filesystem MCP integration tests.
+pytest -m mcp_integration -v
+
+# RAG evaluation.
 python evaluation/run_eval.py
 ```
 
@@ -455,4 +564,7 @@ python scripts/query_parking_knowledge.py --query "What are working hours?"
 
 # prints current parking availability and reservations
 python scripts/show_parking_info.py --reservations --status pending
+
+# MCP Debug Script
+python scripts/find_missing_mcp_approval_records.py
 ```
