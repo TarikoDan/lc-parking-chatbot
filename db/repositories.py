@@ -53,6 +53,9 @@ class BulkOperationResult:
 # =============================================================================
 # Internal helpers
 # =============================================================================
+class ReservationConflictError(RuntimeError):
+    """Raised when car already has an active reservation within requested time."""
+
 def _reservation_reference(reservation_id: str) -> str:
     return reservation_id[:8].upper()
 
@@ -285,6 +288,42 @@ def _find_available_spaces_in_connection(
     return [dict(row) for row in rows]
 
 
+def _find_reservation_conflict_in_connection(
+        conn: sqlite3.Connection,
+        *,
+        car_number: str,
+        start_datetime: str,
+        end_datetime: str,
+) -> ReservationData | None:
+    """
+    Return an active reservation that overlaps the requested time window
+    for the same vehicle plate.
+    A vehicle should not have more than one pending or approved parking
+    reservation at overlapping times.
+    """
+    row = conn.execute(
+        """
+        SELECT reservation_id, status, start_datetime, end_datetime
+        FROM reservations
+        WHERE UPPER(car_number) = ?
+          AND status IN (?, ?)
+          AND start_datetime < ?
+          AND end_datetime > ?
+        ORDER BY created_at ASC
+        LIMIT 1
+        """,
+        (
+            car_number.strip().upper(),
+            ReservationStatus.PENDING,
+            ReservationStatus.APPROVED,
+            end_datetime,
+            start_datetime,
+        ),
+    ).fetchone()
+
+    return _row_to_dict(row)
+
+
 def _approve_reservation_in_connection(
         conn: sqlite3.Connection,
         *,
@@ -508,6 +547,7 @@ def count_available_spaces(
 
 def create_pending_reservation(
         *,
+        reservation_id: str,
         first_name: str,
         last_name: str,
         car_number: str,
@@ -516,40 +556,59 @@ def create_pending_reservation(
         end_datetime: str,
 ) -> str:
     """Create a pending customer reservation request."""
-    reservation_id = str(uuid.uuid4())
     now_iso = now_to_local_iso()
 
     with db_models.get_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO reservations (
-                reservation_id,
-                first_name,
-                last_name,
-                car_number,
-                space_type,
-                space_id,
-                start_datetime,
-                end_datetime,
-                status,
-                created_at,
-                updated_at
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conflicting_reservation = (
+                _find_reservation_conflict_in_connection(
+                    conn,
+                    car_number=car_number,
+                    start_datetime=start_datetime,
+                    end_datetime=end_datetime,
+                )
             )
-            VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
-            """,
-            (
-                reservation_id,
-                first_name.strip(),
-                last_name.strip(),
-                car_number.strip().upper(),
-                space_type,
-                start_datetime,
-                end_datetime,
-                ReservationStatus.PENDING,
-                now_iso,
-                now_iso,
-            ),
-        )
+            if conflicting_reservation:
+                raise ReservationConflictError("Vehicle " f"{car_number} already has an active reservation "
+                                 f"overlapping the requested time.")
+
+            conn.execute(
+                """
+                INSERT INTO reservations (
+                    reservation_id,
+                    first_name,
+                    last_name,
+                    car_number,
+                    space_type,
+                    space_id,
+                    start_datetime,
+                    end_datetime,
+                    status,
+                    created_at,
+                    updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
+                """,
+                (
+                    reservation_id,
+                    first_name.strip(),
+                    last_name.strip(),
+                    car_number.strip().upper(),
+                    space_type,
+                    start_datetime,
+                    end_datetime,
+                    ReservationStatus.PENDING,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+
+            conn.commit()
+
+        except Exception:
+            conn.rollback()
+            raise
 
     return reservation_id
 
@@ -1055,6 +1114,82 @@ def reject_reservation(
     return result
 
 
+def approve_reservation_with_auto_assignment(
+        *,
+        reservation_id: str,
+        preferred_zones: Iterable[str] | str | None = None,
+        excluded_levels: Iterable[str] | str | None = None,
+        admin_comment: str = "",
+) -> OperationResult:
+    """
+    Approve one pending reservation using deterministic automatic allocation.
+    """
+    now_iso = now_to_local_iso()
+
+    with db_models.get_connection() as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
+            _expire_pending_reservations_in_connection(conn, now_iso=now_iso, )
+
+            reservation = _get_reservation_in_connection(conn, reservation_id, )
+
+            referenceId = _reservation_reference(reservation_id)
+            if not reservation:
+                result = OperationResult(
+                    success=False,
+                    reservation_id=reservation_id,
+                    message=f"Reservation {referenceId} was not found.",
+                )
+
+            elif reservation["status"] != ReservationStatus.PENDING:
+                result = OperationResult(
+                    success=False,
+                    reservation_id=reservation_id,
+                    message=f"Reservation {referenceId} is '{reservation['status']}'.", )
+
+            else:
+                spaces = _find_available_spaces_in_connection(
+                    conn,
+                    reservation_id=reservation_id,
+                    space_type=reservation["space_type"],
+                    start_datetime=reservation["start_datetime"],
+                    end_datetime=reservation["end_datetime"],
+                    preferred_zones=preferred_zones,
+                    excluded_levels=excluded_levels,
+                    limit=1,
+                )
+
+                if not spaces:
+                    result = OperationResult(
+                        success=False,
+                        reservation_id=reservation_id,
+                        message=(
+                            "No compatible parking space is currently "
+                            "available for reservation "
+                            f"{referenceId}."
+                        ),
+                    )
+
+                else:
+                    result = _approve_reservation_in_connection(
+                        conn,
+                        reservation_id=reservation_id,
+                        space_code=spaces[0]["space_code"],
+                        admin_comment=admin_comment,
+                        now_iso=now_iso,
+                    )
+
+            conn.commit()
+
+        except Exception:
+            conn.rollback()
+            raise
+
+    return result
+
+
+# TODO: Consider replacing this fn
 def bulk_approve_reservations(
         *,
         reservation_ids: list[str],

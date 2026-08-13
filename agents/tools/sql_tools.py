@@ -28,8 +28,15 @@ from db.repositories import (
     create_pending_reservation,
     get_owned_reservation,
     list_prices,
+    ReservationConflictError,
 )
 from utils.time_utils import parking_now, parse_interval
+from workflows.runtime_context import (
+    ReservationAlreadyCreatedError,
+    WorkflowRuntimeError,
+    get_active_reservation_id,
+    register_created_reservation,
+)
 
 
 @tool
@@ -178,16 +185,44 @@ def create_reservation(
             "or parking type."
         )
 
-    reservation_id = create_pending_reservation(
-        first_name=first_name,
-        last_name=last_name,
-        car_number=car_number,
-        space_type=space_type,
-        start_datetime=start_datetime.isoformat(timespec="seconds"),
-        end_datetime=end_datetime.isoformat(timespec="seconds"),
-    )
+    try:
+        reservation_id = get_active_reservation_id()
+        create_pending_reservation(
+            reservation_id=reservation_id,
+            first_name=first_name,
+            last_name=last_name,
+            car_number=car_number,
+            space_type=space_type,
+            start_datetime=start_datetime.isoformat(timespec="seconds"),
+            end_datetime=end_datetime.isoformat(timespec="seconds"),
+        )
+        register_created_reservation(reservation_id)
+        short_id = reservation_id[:8].upper()
 
-    short_id = reservation_id[:8].upper()
+    except ReservationAlreadyCreatedError:
+        return (
+            "A reservation request has already been submitted and is awaiting "
+            "administrator approval. Please continue with the next reservation "
+            "in a new message."
+        )
+
+    except ReservationConflictError:
+        return (
+            f"❌ Vehicle {car_number} already has a pending or approved "
+            "reservation that overlaps the requested time.\n\n"
+            "Please do not submit the same vehicle twice. If you intended "
+            "to reserve parking for another vehicle, use that vehicle's "
+            "driver name and plate details."
+        )
+
+    except WorkflowRuntimeError:
+        return (
+            "Unable to submit the reservation right now. "
+            "Please try again."
+        )
+
+    except ValueError as exc:
+        return f"Unable to create the reservation: {exc}"
 
     return (
         "✅ Reservation submitted successfully!\n\n"

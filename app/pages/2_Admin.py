@@ -6,10 +6,10 @@ Integrates the HITL agent for reservation review and processing:
 - Auto-expire outdated pending reservations.
 - Provide an admin HITL chat for operational instructions.
 - Require explicit human confirmation before batch writes.
-- Provide manual single-reservation fallback actions.
-
-The HITL LLM may analyse data and stage proposals.
-Only Admin dashboard confirmation invokes database-writing tools.
+- Customer-created reservations pause in LangGraph awaiting admin approval.
+- Manual admin actions resume one reservation workflow.
+- HITL batch proposals resume every matching paused workflow from one Apply click.
+- Each approved workflow performs SQL approval and MCP recording.
 """
 
 from __future__ import annotations
@@ -17,26 +17,20 @@ from __future__ import annotations
 import os
 import sys
 from datetime import datetime
+from typing import Any
 
 import streamlit as st
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage
+
+from agents.rag_agent import build_chat_model
+from workflows.state import AdminDecision
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 load_dotenv()
 
 from agents.hitl_agent import build_hitl_model, run_admin_assistant
-from agents.mcp_agent import (
-    format_recording_results,
-    process_approved_reservations,
-)
-from agents.tools.hitl_tools import (
-    bulk_reject_pending_reservations,
-    execute_bulk_approval,
-    execute_single_approval,
-    reject_reservation,
-)
 from config.settings import ReservationStatus, SpaceType
 from db.repositories import (
     expire_pending_reservations,
@@ -45,7 +39,14 @@ from db.repositories import (
     list_reservations,
 )
 from utils.time_utils import parking_now_text
+from workflows.parking_workflow import (
+    build_parking_workflow,
+    resume_admin_workflow,
+)
 
+# =============================================================================
+# Page configuration
+# =============================================================================
 st.set_page_config(
     page_title="LC Parking — Admin",
     page_icon="🔐",
@@ -56,6 +57,36 @@ ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 
 
+# =============================================================================
+# Cached models and workflow
+# =============================================================================
+@st.cache_resource
+def get_hitl_model() -> Any:
+    """Build the authenticated-admin HITL model once per process."""
+    return build_hitl_model()
+
+
+@st.cache_resource
+def get_parking_workflow() -> Any:
+    """ Build the persistent orchestrated parking workflow. """
+    chat_model = build_chat_model()
+    return build_parking_workflow(chat_model)
+
+
+# =============================================================================
+# Admin browser session state
+# =============================================================================
+def initialize_session_state() -> None:
+    """Initialize state used only by the Admin browser session."""
+    st.session_state.setdefault("admin_authenticated", False)
+    st.session_state.setdefault("admin_messages", [])
+    st.session_state.setdefault("pending_hitl_proposal", None)
+    st.session_state.setdefault("admin_flash_message", None)
+
+
+# =============================================================================
+# Generic helpers
+# =============================================================================
 def get_pending_count(status_counts: dict[str, int]) -> int:
     return status_counts.get(ReservationStatus.PENDING, 0)
 
@@ -68,78 +99,243 @@ def get_available_space_codes(reservation: dict[str, object]) -> list[str]:
     if not spaces:
         return []
 
-    return [space["space_code"] for space in spaces]
-
-
-def format_bulk_approval_result(result) -> str:
-    """Format structured deterministic bulk-approval outcomes."""
-    lines = [
-        "Bulk approval complete: "
-        f"{result.succeeded} succeeded, {result.skipped} skipped."
-    ]
-
-    for outcome in result.outcomes:
-        prefix = "✅" if outcome.success else "⚠️"
-        lines.append(f"{prefix} {outcome.message}")
-
-    return "\n".join(lines)
-
-
-def approval_flash_kind(
-        *,
-        approval_succeeded: bool,
-        all_records_succeeded: bool,
-) -> str:
-    """Choose a dashboard message kind for SQL + MCP workflow outcomes."""
-    if not approval_succeeded:
-        return "error"
-
-    if not all_records_succeeded:
-        return "warning"
-
-    return "success"
+    return [str(space["space_code"]) for space in spaces]
 
 
 def load_reservations(
         status_filter: str,
         type_filter: str,
 ) -> list[dict[str, object]]:
+    """Load dashboard reservation rows using the current filters."""
     return list_reservations(
         status=None if status_filter == "all" else status_filter,
         space_type=None if type_filter == "all" else type_filter,
     )
 
 
-def initialize_session_state() -> None:
-    st.session_state.setdefault("admin_authenticated", False)
-    st.session_state.setdefault("admin_messages", [])
-    st.session_state.setdefault("pending_hitl_proposal", None)
-    st.session_state.setdefault("admin_flash_message", None)
-
-
 def show_flash_message() -> None:
+    """Display one post-rerun action result, then clear it."""
     flash = st.session_state.get("admin_flash_message")
 
     if not flash:
         return
 
-    if flash["kind"] == "success":
-        st.success(flash["content"])
-    elif flash["kind"] == "warning":
-        st.warning(flash["content"])
-    elif flash["kind"] == "error":
-        st.error(flash["content"])
+    kind = str(flash.get("kind", "info"))
+    content = str(flash.get("content", ""))
+
+    if kind == "success":
+        st.success(content)
+    elif kind == "warning":
+        st.warning(content)
+    elif kind == "error":
+        st.error(content)
     else:
-        st.info(flash["content"])
+        st.info(content)
 
     st.session_state.admin_flash_message = None
 
 
-@st.cache_resource
-def get_hitl_model():
-    return build_hitl_model()
+# =============================================================================
+# LangGraph workflow result helpers
+# =============================================================================
+def workflow_action_succeeded(
+        result: dict[str, Any],
+        *,
+        action: str,
+) -> bool:
+    """ Return True only when the complete requested workflow action succeeded. """
+    approval_result = result.get("approval_result", {}, )
+
+    if not isinstance(approval_result, dict):
+        return False
+
+    if not bool(approval_result.get("success")):
+        return False
+
+    if action == "reject":
+        return result.get("workflow_status") == "rejected"
+
+    recording_result = result.get("recording_result", {}, )
+
+    return bool(
+        result.get("workflow_status") == "recording_completed"
+        and isinstance(recording_result, dict)
+        and recording_result.get("success")
+    )
 
 
+def format_workflow_action_result(
+        result: dict[str, Any],
+        *,
+        action: str,
+) -> str:
+    """ Format SQL approval/rejection and MCP recording results for Admin display. """
+    approval_result = result.get("approval_result", {}, )
+    recording_result = result.get("recording_result", {}, )
+    lines: list[str] = []
+
+    if isinstance(approval_result, dict):
+        approval_success = bool(approval_result.get("success"))
+        prefix = "✅" if approval_success else "⚠️"
+        lines.append(
+            f"{prefix} "
+            f"{approval_result.get('message', 'Administrator operation completed.', )}"
+        )
+
+    else:
+        lines.append(
+            "⚠️ Administrator operation produced no result."
+        )
+
+    if action == "approve":
+        if isinstance(recording_result, dict):
+            recording_success = bool(recording_result.get("success"))
+            prefix = "✅" if recording_success else "⚠️"
+            lines.append(
+                f"{prefix} MCP record: "
+                f"{recording_result.get('message', 'No MCP result was returned.', )}")
+
+        elif result.get("workflow_status") == "approved":
+            lines.append(
+                "⚠️ Reservation was approved, but MCP recording did not complete."
+            )
+
+    error_message = str(result.get("error_message", "")).strip()
+
+    if (
+            error_message
+            and result.get("workflow_status")
+            in {"approval_failed", "recording_failed", }
+    ):
+        lines.append(
+            f"⚠️ Workflow note: {error_message}"
+        )
+
+    return "\n".join(lines)
+
+
+def resume_reservation_action(
+        workflow: Any,
+        *,
+        reservation_id: str,
+        admin_decision: AdminDecision,
+) -> dict[str, Any]:
+    """ Resume one paused reservation workflow. """
+    action = admin_decision["action"]
+
+    try:
+        result = resume_admin_workflow(
+            workflow,
+            reservation_id=reservation_id,
+            admin_decision=admin_decision,
+        )
+
+        workflow_result = dict(result)
+
+        return {
+            "reservation_id": reservation_id,
+            "action": action,
+            "success": workflow_action_succeeded(workflow_result, action=action, ),
+            "content": format_workflow_action_result(workflow_result, action=action, ),
+        }
+
+    except Exception as exc:
+        return {
+            "reservation_id": reservation_id,
+            "action": action,
+            "success": False,
+            "content": (
+                "⚠️ Unable to resume reservation workflow "
+                f"`{reservation_id[:8].upper()}`: {exc}"
+            ),
+        }
+
+
+# =============================================================================
+# HITL proposal execution
+# =============================================================================
+def apply_hitl_proposal(
+        workflow: Any,
+        proposal: Any,
+) -> tuple[str, str]:
+    """ Apply single confirmed HITL proposal. """
+    if proposal.action == "bulk_approve":
+        admin_decision: AdminDecision = {
+            "action": "approve",
+            "admin_comment": proposal.admin_comment,
+            "preferred_zones": list(proposal.preferred_zones),
+            "excluded_levels": list(proposal.excluded_levels),
+        }
+        action = "approve"
+
+    elif proposal.action == "bulk_reject":
+        admin_decision: AdminDecision = {
+            "action": "reject",
+            "admin_comment": proposal.admin_comment,
+        }
+        action = "reject"
+
+    else:
+        return (
+            "error",
+            f"Unsupported proposal action: {proposal.action}",
+        )
+
+    outcomes: list[dict[str, Any]] = []
+
+    for reservation_id in proposal.reservation_ids:
+        outcome = resume_reservation_action(
+            workflow,
+            reservation_id=str(reservation_id),
+            admin_decision=admin_decision,
+        )
+        outcomes.append(outcome)
+
+    if not outcomes:
+        return (
+            "error",
+            "No reservations were included in the confirmed proposal.",
+        )
+
+    successful_outcomes = [outcome for outcome in outcomes if outcome["success"]]
+    failed_outcomes = [outcome for outcome in outcomes if not outcome["success"]]
+
+    summary = (
+        f"**Proposal result:** "
+        f"{len(successful_outcomes)} succeeded, "
+        f"{len(failed_outcomes)} failed."
+    )
+
+    details = "\n\n".join(
+        (
+            f"**Reservation "
+            f"`{outcome['reservation_id'][:8].upper()}`**\n\n"
+            f"{outcome['content']}"
+        )
+        for outcome in outcomes
+    )
+
+    content = f"{summary}\n\n{details}"
+
+    if action == "reject":
+        # shown as a warning due to its customer-negative outcome.
+        kind = "warning"
+
+    elif failed_outcomes and successful_outcomes:
+        kind = "warning"
+
+    elif successful_outcomes:
+        kind = "success"
+
+    else:
+        kind = "error"
+
+    return kind, content
+
+
+# =============================================================================
+# Authentication
+# =============================================================================
 initialize_session_state()
 
 if not ADMIN_PASSWORD:
@@ -167,10 +363,14 @@ if not st.session_state.admin_authenticated:
 
     st.stop()
 
+# =============================================================================
+# Dashboard header
+# =============================================================================
 expired_count = expire_pending_reservations()
 status_counts = get_reservation_status_counts()
 pending_count = get_pending_count(status_counts)
 hitl_model = get_hitl_model()
+workflow = get_parking_workflow()
 
 title_column, logout_column = st.columns([8, 1])
 
@@ -201,6 +401,9 @@ show_flash_message()
 
 st.divider()
 
+# =============================================================================
+# Reservation status metrics
+# =============================================================================
 metric_columns = st.columns(6)
 
 for column, status in zip(metric_columns, ReservationStatus.ALL):
@@ -212,6 +415,9 @@ for column, status in zip(metric_columns, ReservationStatus.ALL):
 
 st.divider()
 
+# =============================================================================
+# HITL operations assistant
+# =============================================================================
 st.subheader("🤖 HITL Operations Assistant")
 
 st.caption(
@@ -299,49 +505,13 @@ if proposal:
             ):
                 try:
                     with st.spinner("Applying confirmed action..."):
-                        if proposal.action == "bulk_approve":
-                            approval_result = execute_bulk_approval(
-                                **proposal.tool_kwargs()
-                            )
-
-                            successful_ids = [
-                                outcome.reservation_id
-                                for outcome in approval_result.outcomes
-                                if outcome.success
-                            ]
-
-                            recording_results = process_approved_reservations(
-                                successful_ids
-                            )
-
-                            result = "\n\n".join(
-                                [
-                                    format_bulk_approval_result(approval_result),
-                                    format_recording_results(recording_results),
-                                ]
-                            )
-
-                            all_records_succeeded = (
-                                    0 < approval_result.succeeded == len(recording_results)
-                                    and all(item.success for item in recording_results)
-                            )
-
-                            flash_kind = approval_flash_kind(
-                                approval_succeeded=approval_result.succeeded > 0,
-                                all_records_succeeded=all_records_succeeded,
-                            )
-
-                        else:
-                            result = bulk_reject_pending_reservations.invoke(
-                                proposal.tool_kwargs()
-                            )
-                            flash_kind = "warning"
+                        flash_kind, content = apply_hitl_proposal(workflow, proposal, )
 
                     st.session_state.admin_messages.append(
                         AIMessage(
                             content=(
                                 "**Confirmed action result**\n\n"
-                                f"{result}"
+                                f"{content}"
                             )
                         )
                     )
@@ -349,7 +519,7 @@ if proposal:
                     st.session_state.pending_hitl_proposal = None
                     st.session_state.admin_flash_message = {
                         "kind": flash_kind,
-                        "content": str(result),
+                        "content": content,
                     }
                     st.rerun()
 
@@ -406,8 +576,9 @@ else:
 
 st.divider()
 
-# Manual approval execution
-# 1. Create a columns layout to align the header and the toggle switch
+# =============================================================================
+# Manual reservation management
+# =============================================================================
 header_col, toggle_col = st.columns([3, 1])
 with header_col:
     st.subheader("📋 Reservation Management")
@@ -462,6 +633,7 @@ if show_management:
         st.caption(f"{len(reservations)} reservation(s) found.")
 
         for row in reservations:
+            reservation_id = str(row["reservation_id"])
             start = datetime.fromisoformat(str(row["start_datetime"]))
             end = datetime.fromisoformat(str(row["end_datetime"]))
 
@@ -479,9 +651,9 @@ if show_management:
                 with details_column:
                     st.markdown("#### Reservation details")
                     st.markdown(
-                        f"**Reference:** `{str(row['reservation_id'])[:8].upper()}`"
+                        f"**Reference:** `{reservation_id[:8].upper()}`"
                     )
-                    st.markdown(f"**Full ID:** `{row['reservation_id']}`")
+                    st.markdown(f"**Full ID:** `{reservation_id}`")
                     st.markdown(
                         f"**Customer:** {row['first_name']} {row['last_name']}"
                     )
@@ -505,9 +677,13 @@ if show_management:
                     if row["admin_comment"]:
                         st.markdown(f"**Admin note:** {row['admin_comment']}")
 
-                with actions_column:
-                    reservation_id = str(row["reservation_id"])
+                    if row["status"] == ReservationStatus.PENDING:
+                        st.caption(
+                            "✅ Awaiting administrator decision "
+                            "in the reservation workflow."
+                        )
 
+                with actions_column:
                     if row["status"] == ReservationStatus.PENDING:
                         st.markdown("#### Manual action")
 
@@ -544,40 +720,23 @@ if show_management:
                                     disabled=selected_space is None,
                                     use_container_width=True,
                             ):
-                                approval_result = execute_single_approval(
+                                outcome = resume_reservation_action(
+                                    workflow,
                                     reservation_id=reservation_id,
-                                    space_code=selected_space,
-                                    admin_comment=comment,
-                                )
-
-                                recording_results = []
-
-                                if approval_result.success:
-                                    recording_results = process_approved_reservations(
-                                        [approval_result.reservation_id]
-                                    )
-
-                                sql_prefix = ("✅" if approval_result.success else "⚠️")
-
-                                result = "\n\n".join(
-                                    [
-                                        f"{sql_prefix} {approval_result.message}",
-                                        format_recording_results(recording_results),
-                                    ]
-                                )
-
-                                all_records_succeeded = (
-                                        approval_result.success
-                                        and len(recording_results) == 1
-                                        and recording_results[0].success
+                                    admin_decision={
+                                        "action": "approve",
+                                        "space_code": selected_space,
+                                        "admin_comment": comment,
+                                    },
                                 )
 
                                 st.session_state.admin_flash_message = {
-                                    "kind": approval_flash_kind(
-                                        approval_succeeded=approval_result.success,
-                                        all_records_succeeded=all_records_succeeded,
+                                    "kind": (
+                                        "success"
+                                        if outcome["success"]
+                                        else "warning"
                                     ),
-                                    "content": result,
+                                    "content": outcome["content"],
                                 }
 
                                 st.rerun()
@@ -594,16 +753,18 @@ if show_management:
                                         "is required."
                                     )
                                 else:
-                                    result = reject_reservation.invoke(
-                                        {
-                                            "reservation_id": reservation_id,
+                                    outcome = resume_reservation_action(
+                                        workflow,
+                                        reservation_id=reservation_id,
+                                        admin_decision={
+                                            "action": "reject",
                                             "admin_comment": comment,
                                         }
                                     )
 
                                     st.session_state.admin_flash_message = {
                                         "kind": "warning",
-                                        "content": str(result),
+                                        "content": outcome["content"],
                                     }
                                     st.rerun()
 

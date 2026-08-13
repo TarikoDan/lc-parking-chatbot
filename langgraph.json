@@ -1,0 +1,7 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "parking_reservation": "./workflows/langgraph_app.py:graph"
+  },
+  "env": ".env"
+}

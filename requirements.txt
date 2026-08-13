@@ -12,6 +12,7 @@ langchain-community==0.3.31
 
 # ── LangGraph (v1.x — agentic orchestration) ──────────────────────────────────
 langgraph>=1.0.10
+langgraph-checkpoint-sqlite>=3.0.0
 
 # ── MCP integration ───────────────────────────────────────────────────────────
 langchain-mcp-adapters>=0.3.0

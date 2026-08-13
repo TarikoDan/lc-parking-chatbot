@@ -49,6 +49,16 @@ MCP_FILESYSTEM_SERVER_COMMAND = "npx"
 MCP_FILESYSTEM_SERVER_PACKAGE = "@modelcontextprotocol/server-filesystem"
 MCP_FILESYSTEM_WRITE_TOOL = "write_file"
 
+# =============================================================================
+# LangGraph workflow persistence
+# =============================================================================
+LANGGRAPH_CHECKPOINT_DB_PATH = _resolve_project_path(
+    os.getenv(
+        "LANGGRAPH_CHECKPOINT_DB_PATH",
+        "data/sqlite/langgraph_checkpoints.db",
+    )
+)
+
 
 class SpaceType:
     STANDARD = "standard"

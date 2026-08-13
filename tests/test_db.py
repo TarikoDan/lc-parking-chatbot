@@ -99,7 +99,6 @@ def _insert_reservation(
 ) -> str:
     """Insert a reservation directly for repository test setup."""
     reservation_id = reservation_id or str(uuid4())
-
     start = start_datetime or (
             _local_now_naive() + timedelta(days=2)
     )
@@ -205,111 +204,39 @@ class TestSchema:
     def test_invalid_reservation_status_is_rejected(self):
         now = _local_now_naive()
 
-        with db_models.get_connection() as conn:
-            with pytest.raises(sqlite3.IntegrityError):
-                conn.execute(
-                    """
-                    INSERT INTO reservations (
-                        reservation_id,
-                        first_name,
-                        last_name,
-                        car_number,
-                        space_type,
-                        space_id,
-                        start_datetime,
-                        end_datetime,
-                        status,
-                        created_at,
-                        updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        str(uuid4()),
-                        "Test",
-                        "Customer",
-                        "AA1234BB",
-                        SpaceType.STANDARD,
-                        _iso(now + timedelta(days=1)),
-                        _iso(now + timedelta(days=1, hours=2)),
-                        "unknown_status",
-                        _iso(now),
-                        _iso(now),
-                    ),
-                )
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_reservation(
+                status="unknown_status",
+                space_type=SpaceType.STANDARD,
+                car_number="AA1234BB",
+                start_datetime=now,
+                end_datetime=now + timedelta(hours=2),
+            )
 
     def test_reservation_end_must_be_after_start(self):
         now = _local_now_naive()
 
-        with db_models.get_connection() as conn:
-            with pytest.raises(sqlite3.IntegrityError):
-                conn.execute(
-                    """
-                    INSERT INTO reservations (
-                        reservation_id,
-                        first_name,
-                        last_name,
-                        car_number,
-                        space_type,
-                        space_id,
-                        start_datetime,
-                        end_datetime,
-                        status,
-                        created_at,
-                        updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        str(uuid4()),
-                        "Test",
-                        "Customer",
-                        "AA1234BB",
-                        SpaceType.STANDARD,
-                        _iso(now + timedelta(days=2)),
-                        _iso(now + timedelta(days=1)),
-                        ReservationStatus.PENDING,
-                        _iso(now),
-                        _iso(now),
-                    ),
-                )
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_reservation(
+                status=ReservationStatus.PENDING,
+                space_type=SpaceType.STANDARD,
+                car_number="AA1234BB",
+                start_datetime=now + timedelta(days=2),
+                end_datetime=now + timedelta(days=1),
+            )
 
     def test_nonexistent_space_foreign_key_is_rejected(self):
         now = _local_now_naive()
 
-        with db_models.get_connection() as conn:
-            with pytest.raises(sqlite3.IntegrityError):
-                conn.execute(
-                    """
-                    INSERT INTO reservations (
-                        reservation_id,
-                        first_name,
-                        last_name,
-                        car_number,
-                        space_type,
-                        space_id,
-                        start_datetime,
-                        end_datetime,
-                        status,
-                        created_at,
-                        updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        str(uuid4()),
-                        "Test",
-                        "Customer",
-                        "AA1234BB",
-                        SpaceType.STANDARD,
-                        999999,
-                        _iso(now + timedelta(days=1)),
-                        _iso(now + timedelta(days=1, hours=2)),
-                        ReservationStatus.PENDING,
-                        _iso(now),
-                        _iso(now),
-                    ),
-                )
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert_reservation(
+                status=ReservationStatus.PENDING,
+                space_type=SpaceType.STANDARD,
+                space_id=999999,
+                car_number="AA1234BB",
+                start_datetime=now,
+                end_datetime=now + timedelta(hours=2),
+            )
 
 
 # =============================================================================
@@ -412,7 +339,9 @@ class TestCustomerReservations:
         start = _local_now_naive() + timedelta(days=3)
         end = start + timedelta(hours=2)
 
-        reservation_id = create_pending_reservation(
+        reservation_id = str(uuid4())
+        create_pending_reservation(
+            reservation_id=reservation_id,
             first_name="  Olena ",
             last_name=" Petrenko  ",
             car_number=" aa1234bb ",
@@ -420,8 +349,6 @@ class TestCustomerReservations:
             start_datetime=_iso(start),
             end_datetime=_iso(end),
         )
-
-        UUID(reservation_id)
 
         reservation = get_reservation(reservation_id)
 
@@ -431,11 +358,7 @@ class TestCustomerReservations:
         assert reservation["car_number"] == "AA1234BB"
         assert reservation["status"] == ReservationStatus.PENDING
         assert reservation["space_id"] is None
-
-        created_at = datetime.fromisoformat(
-            reservation["created_at"]
-        )
-
+        created_at = datetime.fromisoformat(reservation["created_at"])
         assert created_at.tzinfo is None
 
     def test_customer_can_load_own_reservation_by_short_reference(self):

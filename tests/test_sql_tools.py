@@ -5,7 +5,6 @@ All repository and time dependencies are mocked. These tests do not require
 an OpenAI key, an initialized SQLite database, or existing reservation data.
 """
 
-
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,7 +12,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from agents.tools import sql_tools
-
+from workflows.runtime_context import reservation_workflow_runtime
 
 PARKING_TZ = ZoneInfo("Europe/Kyiv")
 FIXED_NOW = datetime(
@@ -46,9 +45,9 @@ class TestParkingPrices:
         ]
 
         with patch.object(
-            sql_tools,
-            "list_prices",
-            return_value=rows,
+                sql_tools,
+                "list_prices",
+                return_value=rows,
         ):
             result = sql_tools.get_parking_prices.invoke({})
 
@@ -59,9 +58,9 @@ class TestParkingPrices:
 
     def test_empty_price_list_returns_safe_message(self):
         with patch.object(
-            sql_tools,
-            "list_prices",
-            return_value=[],
+                sql_tools,
+                "list_prices",
+                return_value=[],
         ):
             result = sql_tools.get_parking_prices.invoke({})
 
@@ -96,9 +95,9 @@ class TestAvailability:
 
     def test_past_availability_request_is_rejected(self):
         with patch.object(
-            sql_tools,
-            "parking_now",
-            return_value=FIXED_NOW,
+                sql_tools,
+                "parking_now",
+                return_value=FIXED_NOW,
         ):
             result = sql_tools.get_availability.invoke(
                 {
@@ -169,9 +168,9 @@ class TestAvailability:
 class TestReservationCreation:
     def test_past_reservation_is_rejected(self):
         with patch.object(
-            sql_tools,
-            "parking_now",
-            return_value=FIXED_NOW,
+                sql_tools,
+                "parking_now",
+                return_value=FIXED_NOW,
         ):
             result = sql_tools.create_reservation.invoke(
                 {
@@ -266,8 +265,8 @@ class TestReservationCreation:
             patch.object(
                 sql_tools,
                 "create_pending_reservation",
-                return_value=reservation_id,
             ) as create_pending,
+            reservation_workflow_runtime(reservation_id),
         ):
             result = sql_tools.create_reservation.invoke(
                 {
@@ -287,6 +286,7 @@ class TestReservationCreation:
         assert "AA1234BB" in result
 
         create_pending.assert_called_once_with(
+            reservation_id=reservation_id,
             first_name="Olena",
             last_name="Petrenko",
             car_number="AA1234BB",
@@ -295,13 +295,12 @@ class TestReservationCreation:
             end_datetime="2030-01-02T12:00:00",
         )
 
-
 class TestOwnedReservationTools:
     def test_unknown_reservation_does_not_reveal_details(self):
         with patch.object(
-            sql_tools,
-            "get_owned_reservation",
-            return_value=None,
+                sql_tools,
+                "get_owned_reservation",
+                return_value=None,
         ):
             result = sql_tools.get_own_reservation.invoke(
                 {
@@ -332,9 +331,9 @@ class TestOwnedReservationTools:
         }
 
         with patch.object(
-            sql_tools,
-            "get_owned_reservation",
-            return_value=reservation,
+                sql_tools,
+                "get_owned_reservation",
+                return_value=reservation,
         ):
             result = sql_tools.get_own_reservation.invoke(
                 {
@@ -358,9 +357,9 @@ class TestOwnedReservationTools:
         )
 
         with patch.object(
-            sql_tools,
-            "cancel_owned_pending_reservation",
-            return_value=result_object,
+                sql_tools,
+                "cancel_owned_pending_reservation",
+                return_value=result_object,
         ):
             result = sql_tools.cancel_reservation.invoke(
                 {
@@ -381,9 +380,9 @@ class TestOwnedReservationTools:
         )
 
         with patch.object(
-            sql_tools,
-            "cancel_owned_pending_reservation",
-            return_value=result_object,
+                sql_tools,
+                "cancel_owned_pending_reservation",
+                return_value=result_object,
         ):
             result = sql_tools.cancel_reservation.invoke(
                 {
